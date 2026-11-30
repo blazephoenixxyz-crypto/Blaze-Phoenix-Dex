@@ -21,18 +21,22 @@ before any public disclosure.
 
 ## Scope
 
-Six surfaces are in scope. The campaign page,
-[blazephoenix.xyz/bounty](https://blazephoenix.xyz/bounty), carries the same list
-and the reporting window.
+Four surfaces are in scope until the campaign closes on **4 December 2026, 23:59
+UTC**. The campaign page,
+[blazephoenix.xyz/bounty](https://blazephoenix.xyz/bounty), carries the same list.
 
 | Surface | What is covered | Hunt for | Source |
 |---|---|---|---|
-| DEX aggregator | Router, Solver, Hub, Quoter and Core: the deployed contracts and the release that launches after the campaign. `GET /api/deployments` is the authoritative list of what is deployed. | A quote diverging from execution; the Iron-Law floor bypassed; route weight sourced from self-reported pool state; a hostile hook reaching a user's swap. | [Blaze-Phoenix-Dex](https://github.com/blazephoenixxyz-crypto/Blaze-Phoenix-Dex) |
-| Staking engine | `BlazePhoenixStaking` and `BlazePhoenixMathLib`, published ahead of launch so they can be broken first. | Insolvency reachable, or value paid to the wrong party even while the conservation guard balances. | [Blaze-Phoenix-Staking](https://github.com/blazephoenixxyz-crypto/Blaze-Phoenix-Staking) |
 | Public API | `/api/quote`, `/api/verify`, `/api/stats`, `/api/tape`, `/api/openapi.json` and the rest of `blazephoenix.xyz/api`. | A response that makes a caller sign a worse trade than the chain would settle; cache poisoning; injection; authorisation bypass. | [Blaze-Phoenix-API](https://github.com/blazephoenixxyz-crypto/Blaze-Phoenix-API) |
 | MCP server and agent surfaces | `blazephoenix.xyz/mcp`, `/.well-known/mcp.json`, `/agents`, `llms.txt`, the machine-readable files, and the local server `@blazephoenix/mcp`. | A tool call or file that steers an AI agent into signing a harmful transaction, leaking data, or trusting forged content. | [blazephoenix-mcp](https://github.com/blazephoenixxyz-crypto/blazephoenix-mcp) |
 | SDK and calldata | `@blazephoenix/sdk`, and the route and calldata the API, MCP server and front end hand to integrators. | Calldata that encodes a different recipient, token, amount or minimum than the caller asked for. | [SDK](https://github.com/blazephoenixxyz-crypto/SDK) |
-| Website | `blazephoenix.xyz`: the swap, staking and API tabs. | The interface showing one trade and asking the wallet to sign another; stored or reflected XSS with impact. | none published |
+| Hermes plugin | The `blazephoenix` plugin for Hermes Agent and its tools `blazephoenix_quote`, `blazephoenix_verify_calldata`, `blazephoenix_usd_value` and `blazephoenix_chains`. | A quote or calldata the plugin accepts although it differs from what your own node returned or from what the user asked for. | [blazephoenix-hermes-plugin](https://github.com/blazephoenixxyz-crypto/blazephoenix-hermes-plugin) |
+
+The DEX aggregator, the staking engine and the website are no longer in scope.
+Reports on them submitted before the campaign page announced this change are
+still assessed under the published method. Later reports on them are welcome as responsible disclosure,
+without an award. Safe harbour covers good-faith research on every surface,
+these included, carried out up to the close.
 
 ## Out of scope
 
@@ -60,7 +64,8 @@ documented, in [`docs/KNOWN_ISSUES.md`](docs/KNOWN_ISSUES.md). Read it before re
 - **API, MCP endpoint and website.** Test only against `blazephoenix.xyz`, or
   against your own local run of the published source. Do not test other hostnames,
   or the infrastructure and third-party services behind them.
-- **SDK and local MCP server.** They run entirely on your own RPC. Test them locally.
+- **SDK, local MCP server and Hermes plugin.** They run entirely on your own RPC.
+  Test them locally.
 - **No volumetric testing.** No denial-of-service, load testing, spam or
   rate-limit exhaustion of the public API.
 - **Stop at proof of concept.** Show the issue with the minimum needed; do not
@@ -159,9 +164,8 @@ eyes rather than discover the terms after doing the work:
    granted is not something we can promise. What we can promise is the quantity
    and the schedule.
 2. **Payouts begin after the 15 December 2026 launch.** Reports are accepted, triaged and
-   acknowledged from now; settlement of awards starts after that date. If that
-   timing does not work for you, it is entirely reasonable to wait — the scope
-   is not going anywhere.
+   acknowledged until the campaign closes on 4 December 2026, 23:59 UTC (see
+   Scope); settlement of awards starts after the launch.
 3. **Severity is our assessment, and we will show our reasoning.** Where we
    disagree with a reporter's rating we will say why in writing rather than
    silently downgrading.
@@ -190,7 +194,8 @@ action against you for research that complied with this policy, we will make tha
 authorisation known publicly and in writing.
 
 Good faith means, concretely: you work only against the surfaces named in Scope,
-following the Testing rules;
+or, until the close, the surfaces Scope lists as no longer in scope, following the
+Testing rules;
 you do not destroy data, degrade service for others, or access funds or
 information beyond the minimum needed to demonstrate the issue; you stop at proof
 of concept rather than extracting value; and you report promptly and give us a
