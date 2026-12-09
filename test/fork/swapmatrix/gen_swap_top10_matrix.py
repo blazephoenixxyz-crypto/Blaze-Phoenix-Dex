@@ -125,9 +125,10 @@ def main():
         w("    function _wire() internal override {")
         w(f"        _core({mgr});")
         w(f"        hub.addBridge({weth}); hub.addBridge({usd});")
+        # _v4Wire first: a native V4 row (addV4 with address(0)) needs the Router's WETH (Hub:978).
+        w(f"        _v4Wire({mgr}, {weth}, {usd});")
         for l in wire:
             w(f"        {l}")
-        w(f"        _v4Wire({mgr}, {weth}, {usd});")
         w("    }")
         w("    function _cells() internal override {")
         for c in cells:
