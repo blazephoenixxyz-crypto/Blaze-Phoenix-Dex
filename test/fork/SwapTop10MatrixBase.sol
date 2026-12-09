@@ -2,9 +2,13 @@
 pragma solidity 0.8.36;
 
 import {console2} from "forge-std/Test.sol";
-import {BlazePhoenixRouter} from "../../src/BlazePhoenixRouter.sol";
+import {BlazePhoenixRouter, IPermit2} from "../../src/BlazePhoenixRouter.sol";
 import {BlazePhoenixCore as BPC, Route, Leg, Hop, PoolInfo} from "../../src/BlazePhoenixCore.sol";
 import {TokenSweepBase} from "./TokenSweep.t.sol";
+
+interface IPermit2DomainSM {
+    function DOMAIN_SEPARATOR() external view returns (bytes32);
+}
 
 interface IErc20SM {
     function balanceOf(address) external view returns (uint256);
@@ -220,6 +224,9 @@ abstract contract SwapTop10MatrixBase is TokenSweepBase {
         vm.revertToStateAndDelete(snap);
 
         _fund(tIn, amt);
+        address[] memory vs = new address[](1);
+        vs[0] = _venue(i);
+        FeeSnap memory fs = _snapFee(tIn, tOut, vs);
         uint256 before = IErc20SM(tOut).balanceOf(USER);
         vm.prank(USER);
         uint256 g0 = gasleft();
@@ -231,11 +238,138 @@ abstract contract SwapTop10MatrixBase is TokenSweepBase {
         assertTrue(exactOk, string.concat(tag, ": the exact door reverted on a route that settles"));
         assertLe(exactOut, out, string.concat(tag, ": exact door above the fill (FidelityMatrix.t.sol:170)"));
         assertLe((out - exactOut) * 10_000, exactOut, string.concat(tag, ": exact door > 1 bps under the fill (whitepaper-v2.3.1.md:1322)"));
-        // A one-leg route through a pool never beats that pool taken directly (the fee is on the input).
+        // A one-leg route through a pool never beats that pool taken directly: the protocol fee
+        // comes out of the route's input or, into a bridge, out of what the pool paid.
         if (direct > 0) assertLe(out, direct, string.concat(tag, ": the Router beat the pool it routes through"));
         _assertEmpty(tIn, tOut, tag);
-        console2.log(string.concat("SPENT\t", tag), amt - IErc20SM(tIn).balanceOf(USER));
+        uint256 spent = amt - IErc20SM(tIn).balanceOf(USER);
+        console2.log(string.concat("SPENT\t", tag), spent);
+        _assertFee1(tag, tIn, tOut, amt, spent, out, direct, vs, fs);
         _gasRow(tag, amt, out, exactOut, direct, gRouter, gDirect);
+    }
+
+    // ───────────────────────────── the protocol fee ─────────────────────────────
+    //
+    // Every settled cell measures the protocol fee where it lands: the two treasury slots the
+    // bench deploys the Router with (TokenSweep.t.sol:43-44), each slot's balance plus what the
+    // Router booked to it as owed (a push the token refused, BlazePhoenixRouter.sol:824-840). The
+    // base of the fee is read on the venue's side, never from the Router: what the pool paid out
+    // (a route into a bridge pays on its output, BlazePhoenixCore.sol:447) or what the route
+    // committed (every other route pays on the input of the first hop whose input is a bridge,
+    // or on every hop when none is, BlazePhoenixCore.sol:439-453). The fee is the rate of the
+    // Core's constant on that base, rounded up (BlazePhoenixRouter.sol:767-775), and it is
+    // positive on every settled cell, dust included: there is no dust exemption.
+
+    /// Balances read before a fill: the fee recipients' and the venues' of the hop's two tokens.
+    struct FeeSnap { uint256 fIn; uint256 fOut; uint256[] vIn; uint256[] vOut; }
+
+    function _feeHeld(address t) internal view returns (uint256) {
+        return IErc20SM(t).balanceOf(T1) + IErc20SM(t).balanceOf(T2) + router.owed(t, 0) + router.owed(t, 1);
+    }
+
+    /// A native V4 pool is paid and pays in ETH, so the WETH side of a venue counts its ETH too.
+    function _venueHeld(address v, address t) internal view returns (uint256 b) {
+        b = IErc20SM(t).balanceOf(v);
+        if (t == _weth()) b += v.balance;
+    }
+
+    /// The venue of a cell: its pool, or the PoolManager for a V4 cell.
+    function _venue(uint256 i) internal view returns (address) {
+        return cells[i].pool == address(0) ? hub.v4PoolManager() : cells[i].pool;
+    }
+
+    /// The fee owed on `base`, rounded up. Written here and not called from the Core, so a change
+    /// to the Router's rounding turns the cell red; the rate is the Core's own constant.
+    function _feeOn(uint256 base) internal pure returns (uint256) {
+        return (base * BPC.PROTOCOL_FEE_BPS + BPC.BPS - 1) / BPC.BPS;
+    }
+
+    function _snapFee(address tIn, address tOut, address[] memory vs) internal view returns (FeeSnap memory s) {
+        s.fIn = _feeHeld(tIn);
+        s.fOut = _feeHeld(tOut);
+        s.vIn = new uint256[](vs.length);
+        s.vOut = new uint256[](vs.length);
+        for (uint256 k; k < vs.length; ++k) {
+            s.vIn[k] = _venueHeld(vs[k], tIn);
+            s.vOut[k] = _venueHeld(vs[k], tOut);
+        }
+    }
+
+    /// One hop over `vs` (one venue, or two for a split). What a venue keeps of its input is
+    /// bounded, not equal: a Solidly pool forwards its LP fee to a separate fee contract. `spent` is the payer's measured spend,
+    /// `amt` what the route committed (its legs sum to it).
+    function _assertFee1(
+        string memory tag, address tIn, address tOut, uint256 amt, uint256 spent, uint256 out, uint256 direct,
+        address[] memory vs, FeeSnap memory s
+    ) internal view {
+        uint256 fIn = _feeHeld(tIn) - s.fIn;
+        uint256 fOut = _feeHeld(tOut) - s.fOut;
+        uint256 took;
+        uint256 gave;
+        for (uint256 k; k < vs.length; ++k) {
+            took += _venueHeld(vs[k], tIn) - s.vIn[k];
+            gave += s.vOut[k] - _venueHeld(vs[k], tOut);
+        }
+        bool onOut = hub.isBridgeToken(tOut);
+        if (onOut) {
+            assertEq(fIn, 0, string.concat(tag, ": fee: a route into a bridge paid on its input"));
+            assertEq(fOut, _feeOn(gave), string.concat(tag, ": fee: recipients' delta != rate x what the pool paid"));
+            assertEq(out + fOut, gave, string.concat(tag, ": fee: delivered + fee != what the pool paid"));
+            assertLe(took, spent, string.concat(tag, ": fee: the pool took more than the payer spent"));
+        } else {
+            assertEq(fOut, 0, string.concat(tag, ": fee: a route out of a non-bridge paid on its output"));
+            assertEq(fIn, _feeOn(amt), string.concat(tag, ": fee: recipients' delta != rate x the committed input"));
+            assertLe(took + fIn, spent, string.concat(tag, ": fee: pool's take + fee above the payer's spend"));
+        }
+        assertGt(fIn + fOut, 0, string.concat(tag, ": fee: settled without a protocol fee"));
+        _feeRow(tag, onOut ? "out" : "in0", onOut ? tOut : tIn, onOut ? gave : amt, fIn + fOut, direct, gave);
+    }
+
+    /// Two hops `t[0] -> t[1] -> t[2]` over venues `v0`, `v1`. The fee is charged on the input of
+    /// the first hop whose input is a bridge, or on both hops when neither input is one; its base
+    /// on hop 1 is what hop 0's pool paid (BlazePhoenixRouter.sol:758-766). A two-hop route never
+    /// pays on its output. `midBack` is the middle token returned to the payer, if any.
+    function _assertFee2(
+        string memory tag, address[3] memory t, uint256 amt, uint256 spent, uint256 midBack, uint256 out,
+        address v0, address v1, FeeSnap memory s0, FeeSnap memory s1
+    ) internal view {
+        uint256 fA = _feeHeld(t[0]) - s0.fIn;
+        uint256 fM = _feeHeld(t[1]) - s0.fOut;
+        assertEq(_feeHeld(t[2]) - s1.fOut, 0, string.concat(tag, ": fee: a two-hop route paid on its output"));
+        uint256 took0 = _venueHeld(v0, t[0]) - s0.vIn[0];
+        uint256 gave0 = s0.vOut[0] - _venueHeld(v0, t[1]);
+        uint256 took1 = _venueHeld(v1, t[1]) - s1.vIn[0];
+        assertEq(s1.vOut[0] - _venueHeld(v1, t[2]), out, string.concat(tag, ": fee: delivered != what hop 1's pool paid"));
+        bool bA = hub.isBridgeToken(t[0]);
+        bool hop0 = bA || !hub.isBridgeToken(t[1]);
+        bool hop1 = !bA;
+        if (hop0) {
+            assertEq(fA, _feeOn(amt), string.concat(tag, ": fee: hop 0 delta != rate x the committed input"));
+            assertLe(took0 + fA, spent, string.concat(tag, ": fee: hop 0 pool's take + fee above the payer's spend"));
+        } else {
+            assertEq(fA, 0, string.concat(tag, ": fee: hop 0 paid where the calendar anchors hop 1"));
+            assertLe(took0, spent, string.concat(tag, ": fee: hop 0 pool took more than the payer spent"));
+        }
+        if (hop1) {
+            assertEq(fM, _feeOn(gave0), string.concat(tag, ": fee: hop 1 delta != rate x what hop 0's pool paid"));
+            assertLe(took1 + fM + midBack, gave0, string.concat(tag, ": fee: hop 1 take + fee + returned above hop 0's output"));
+        } else {
+            assertEq(fM, 0, string.concat(tag, ": fee: hop 1 paid where the calendar anchors hop 0"));
+            assertLe(took1 + midBack, gave0, string.concat(tag, ": fee: hop 1 take + returned above hop 0's output"));
+        }
+        assertGt(fA + fM, 0, string.concat(tag, ": fee: settled without a protocol fee"));
+        if (hop0) _feeRow(tag, "in0", t[0], amt, fA, 0, 0);
+        if (hop1) _feeRow(tag, "in1", t[1], gave0, fM, 0, 0);
+    }
+
+    /// FEE row: regime, fee token, base, fee, the direct swap's output and what the pool paid the
+    /// Router (their difference is the venue-side haircut: 0, or 1 wei on a Solidly ask,
+    /// BlazePhoenixCore.sol:1531-1533).
+    function _feeRow(string memory tag, string memory regime, address tok, uint256 base, uint256 fee, uint256 direct, uint256 gross)
+        internal pure
+    {
+        console2.log(string.concat("FEE\t", tag, "\t", regime, "\t", vm.toString(tok), "\t", vm.toString(base), "\t",
+            vm.toString(fee), "\t", vm.toString(direct), "\t", vm.toString(gross)));
     }
 
     function _gasRow(string memory tag, uint256 amt, uint256 out, uint256 exactOut, uint256 direct, uint256 gR, uint256 gD) internal pure {
@@ -364,6 +498,10 @@ abstract contract SwapTop10MatrixBase is TokenSweepBase {
         uint256 sim = router.swapExactInNative{value: amt}(r, 1, USER, block.timestamp);
         vm.revertToStateAndDelete(snap);
         uint256 before = IErc20SM(c.tB).balanceOf(USER);
+        uint256 wethBefore = IErc20SM(c.tA).balanceOf(USER);
+        address[] memory vs = new address[](1);
+        vs[0] = _venue(i);
+        FeeSnap memory fs = _snapFee(c.tA, c.tB, vs);
         vm.prank(USER);
         uint256 g0 = gasleft();
         uint256 out = router.swapExactInNative{value: amt}(r, sim, USER, block.timestamp);
@@ -372,6 +510,9 @@ abstract contract SwapTop10MatrixBase is TokenSweepBase {
         assertEq(IErc20SM(c.tB).balanceOf(USER) - before, out, "native delta != return");
         assertEq(address(router).balance, 0, "Router holds ETH");
         _assertEmpty(c.tA, c.tB, "native");
+        // The unspent input comes back to the payer as WETH (native output is not a door).
+        _assertFee1(string.concat(_chain(), "/", c.dex, "/nativeIn"), c.tA, c.tB, amt,
+            amt - (IErc20SM(c.tA).balanceOf(USER) - wethBefore), out, 0, vs, fs);
         _gasRow(string.concat(_chain(), "/", c.dex, "/nativeIn"), amt, out, 0, 0, g, 0);
     }
 
@@ -391,13 +532,93 @@ abstract contract SwapTop10MatrixBase is TokenSweepBase {
         (bool ok, uint256 sim, bytes memory err) = _dryRun(r, a, amt);
         if (!ok) { _assertRouterE(err, type(uint16).max, "2hop"); revert("2hop: the dry run reverted"); }
         _fund(a, amt);
+        address[] memory v0 = new address[](1);
+        v0[0] = _venue(i);
+        address[] memory v1 = new address[](1);
+        v1[0] = _venue(j);
+        require(v0[0] != v1[0], "2hop: the two hops share a venue; the fee base cannot be read per venue");
+        FeeSnap memory s0 = _snapFee(a, mid, v0);
+        FeeSnap memory s1 = _snapFee(mid, b, v1);
+        uint256 midBefore = IErc20SM(mid).balanceOf(USER);
         vm.prank(USER);
         uint256 g0 = gasleft();
         uint256 out = router.swapExactIn(r, amt, sim, USER, block.timestamp);
         uint256 g = g0 - gasleft();
         assertEq(out, sim, "2hop fill != dry run");
         _assertEmpty(a, b, "2hop"); _assertEmpty(mid, b, "2hop mid");
+        _assertFee2(string.concat(_chain(), "/2hop/", cells[i].dex, "+", cells[j].dex), [a, mid, b], amt,
+            amt - IErc20SM(a).balanceOf(USER), IErc20SM(mid).balanceOf(USER) - midBefore, out, v0[0], v1[0], s0, s1);
         _gasRow(string.concat(_chain(), "/2hop/", cells[i].dex, "+", cells[j].dex), amt, out, 0, 0, g, 0);
+    }
+
+    /// The Permit2 door (BlazePhoenixRouter.sol:461) on the chain's canonical Permit2: the same
+    /// route as the classic door, signed by a key, settles to the same output and pays the fee.
+    function _edgePermit2(uint256 i) internal {
+        _assertIdentity(i);
+        Cell memory c = cells[i];
+        address p2 = router.permit2();
+        assertGt(p2.code.length, 0, "permit2: no Permit2 code at the Router's address on this chain");
+        uint256 amt = _size(i, c.tA, SMALL);
+        Route memory r = _route1(i, c.tA, c.tB, amt);
+        uint256 sim = _simSmall(i);
+        uint256 pk = uint256(keccak256("swapmatrix.permit2.payer"));
+        address payer = vm.addr(pk);
+        deal(c.tA, payer, amt);
+        vm.prank(payer);
+        IErc20SM(c.tA).approve(p2, amt);
+        IPermit2.PermitTransferFrom memory permit = IPermit2.PermitTransferFrom({
+            permitted: IPermit2.TokenPermissions({token: c.tA, amount: amt}), nonce: 0, deadline: block.timestamp
+        });
+        bytes32 tp = keccak256(abi.encode(keccak256("TokenPermissions(address token,uint256 amount)"), c.tA, amt));
+        bytes32 st = keccak256(abi.encode(
+            keccak256("PermitTransferFrom(TokenPermissions permitted,address spender,uint256 nonce,uint256 deadline)TokenPermissions(address token,uint256 amount)"),
+            tp, address(router), uint256(0), block.timestamp));
+        (uint8 v, bytes32 rr, bytes32 ss) = vm.sign(pk, keccak256(abi.encodePacked("\x19\x01", IPermit2DomainSM(p2).DOMAIN_SEPARATOR(), st)));
+        address[] memory vs = new address[](1);
+        vs[0] = _venue(i);
+        FeeSnap memory fs = _snapFee(c.tA, c.tB, vs);
+        vm.prank(payer);
+        uint256 g0 = gasleft();
+        uint256 out = router.swapExactInWithPermit2(r, amt, sim, payer, block.timestamp, permit, abi.encodePacked(rr, ss, v));
+        uint256 g = g0 - gasleft();
+        assertEq(out, sim, "permit2: fill != the classic door's dry run (same route, same state)");
+        assertEq(IErc20SM(c.tB).balanceOf(payer), out, "permit2: delta != return");
+        _assertEmpty(c.tA, c.tB, "permit2");
+        string memory tag = string.concat(_chain(), "/", c.dex, "/permit2");
+        _assertFee1(tag, c.tA, c.tB, amt, amt - IErc20SM(c.tA).balanceOf(payer), out, 0, vs, fs);
+        _gasRow(tag, amt, out, 0, 0, g, 0);
+    }
+
+    /// The on-chain door (BlazePhoenixRouter.sol:555): the Solver picks the route in the same
+    /// transaction, so the venues are not known in advance. The fee is read at the recipients:
+    /// positive, in exactly one token; into a bridge on one hop it is the rate on delivered + fee,
+    /// otherwise on the input it is at most the rate on the order (its base is min(pull, legs),
+    /// BlazePhoenixRouter.sol:752-757).
+    function _edgeBest(uint256 i) internal {
+        Cell memory c = cells[i];
+        uint256 amt = _size(i, c.tA, SMALL);
+        _fund(c.tA, amt);
+        uint256 before = IErc20SM(c.tB).balanceOf(USER);
+        uint256 fA0 = _feeHeld(c.tA);
+        uint256 fB0 = _feeHeld(c.tB);
+        vm.prank(USER);
+        uint256 g0 = gasleft();
+        uint256 out = router.swapBestExactIn(c.tA, c.tB, amt, 1, USER, block.timestamp);
+        uint256 g = g0 - gasleft();
+        assertEq(IErc20SM(c.tB).balanceOf(USER) - before, out, "best: delta != return");
+        _assertEmpty(c.tA, c.tB, "best");
+        uint256 fA = _feeHeld(c.tA) - fA0;
+        uint256 fB = _feeHeld(c.tB) - fB0;
+        string memory tag = string.concat(_chain(), "/", c.dex, "/best");
+        assertTrue((fA == 0) != (fB == 0), string.concat(tag, ": fee: not in exactly one token"));
+        if (fB > 0) {
+            assertEq(fB, _feeOn(out + fB), string.concat(tag, ": fee: output fee != rate x (delivered + fee)"));
+            _feeRow(tag, "out", c.tB, out + fB, fB, 0, 0);
+        } else {
+            assertLe(fA, _feeOn(amt), string.concat(tag, ": fee: input fee above rate x the order"));
+            _feeRow(tag, "in", c.tA, amt, fA, 0, 0);
+        }
+        _gasRow(tag, amt, out, 0, 0, g, 0);
     }
 
     /// Three hops: MAX_HOPS = 2 (BlazePhoenixCore.sol:140) and the Router refuses with RouterE(3)
@@ -435,12 +656,19 @@ abstract contract SwapTop10MatrixBase is TokenSweepBase {
         (bool ok, uint256 sim, ) = _dryRun(r, c.tA, amt);
         assertTrue(ok, "split: the dry run reverted");
         _fund(c.tA, amt);
+        address[] memory vs = new address[](2);
+        vs[0] = _venue(i);
+        vs[1] = _venue(j);
+        require(vs[0] != vs[1], "split: the two legs share a venue; the fee base cannot be read per venue");
+        FeeSnap memory fs = _snapFee(c.tA, c.tB, vs);
         vm.prank(USER);
         uint256 g0 = gasleft();
         uint256 out = router.swapExactIn(r, amt, sim, USER, block.timestamp);
         uint256 g = g0 - gasleft();
         assertEq(out, sim, "split fill != dry run");
         _assertEmpty(c.tA, c.tB, "split");
+        _assertFee1(string.concat(_chain(), "/split/", c.dex, "+", cells[j].dex), c.tA, c.tB, amt,
+            amt - IErc20SM(c.tA).balanceOf(USER), out, 0, vs, fs);
         _gasRow(string.concat(_chain(), "/split/", c.dex, "+", cells[j].dex), amt, out, 0, 0, g, 0);
     }
 

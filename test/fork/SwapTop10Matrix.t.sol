@@ -207,6 +207,8 @@ contract SwapMatrixBaseEdges is BaseSwapFixture {
     function test_Base_UniV3_500_WethUsdc_ThreeHops_RefusedMaxHops() public { _threeHopRefused(0); }
     function test_Base_TwoHop_CbbtcWethUsdc_UniV3ThenAeroSlipstream() public { _twoHop(1, 4, cells[1].tB, cells[1].tA, cells[4].tB); }
     function test_Base_Split_WethUsdc_UniV3AndAeroSlipstream() public { _split(0, 4); }
+    function test_Base_UniV3_500_WethUsdc_Permit2Door_SettlesAndPaysTheFee() public { _edgePermit2(0); }
+    function test_Base_UniV3_500_WethUsdc_BestDoor_SettlesAndPaysTheFee() public { _edgeBest(0); }
 }
 
 contract SwapMatrixBaseMega is BaseSwapFixture {
@@ -305,6 +307,8 @@ contract SwapMatrixEthereumEdges is EthereumSwapFixture {
     function test_Ethereum_UniV3_500_WethUsdc_ThreeHops_RefusedMaxHops() public { _threeHopRefused(0); }
     function test_Ethereum_TwoHop_WbtcWethUsdc_UniV3ThenUniV4() public { _twoHop(1, 2, cells[1].tB, cells[1].tA, cells[2].tB); }
     function test_Ethereum_Split_WethUsdc_UniV3AndUniV4() public { _split(0, 2); }
+    function test_Ethereum_UniV3_500_WethUsdc_Permit2Door_SettlesAndPaysTheFee() public { _edgePermit2(0); }
+    function test_Ethereum_UniV3_500_WethUsdc_BestDoor_SettlesAndPaysTheFee() public { _edgeBest(0); }
 }
 
 contract SwapMatrixEthereumMega is EthereumSwapFixture {
@@ -438,6 +442,8 @@ contract SwapMatrixOptimismEdges is OptimismSwapFixture {
     function test_Optimism_UniV3_500_WethUsdc_ThreeHops_RefusedMaxHops() public { _threeHopRefused(0); }
     function test_Optimism_TwoHop_VeloUsdcWeth_VelodromeV2ThenUniV3() public { _twoHop(3, 0, cells[3].tB, cells[3].tA, cells[0].tA); }
     function test_Optimism_Split_WethUsdc_UniV3AndVelodromeV3() public { _split(0, 1); }
+    function test_Optimism_UniV3_500_WethUsdc_Permit2Door_SettlesAndPaysTheFee() public { _edgePermit2(0); }
+    function test_Optimism_UniV3_500_WethUsdc_BestDoor_SettlesAndPaysTheFee() public { _edgeBest(0); }
 }
 
 contract SwapMatrixOptimismMega is OptimismSwapFixture {
@@ -555,6 +561,8 @@ contract SwapMatrixArbitrumEdges is ArbitrumSwapFixture {
     function test_Arbitrum_UniV3_500_WethUsdc_ThreeHops_RefusedMaxHops() public { _threeHopRefused(0); }
     function test_Arbitrum_TwoHop_WbtcWethUsdc_UniV3ThenCamelotV3() public { _twoHop(1, 3, cells[1].tB, cells[1].tA, cells[3].tB); }
     function test_Arbitrum_Split_WethUsdc_UniV3AndPancakeV3() public { _split(0, 2); }
+    function test_Arbitrum_UniV3_500_WethUsdc_Permit2Door_SettlesAndPaysTheFee() public { _edgePermit2(0); }
+    function test_Arbitrum_UniV3_500_WethUsdc_BestDoor_SettlesAndPaysTheFee() public { _edgeBest(0); }
 }
 
 contract SwapMatrixArbitrumMega is ArbitrumSwapFixture {
@@ -669,6 +677,8 @@ contract SwapMatrixRobinhoodEdges is RobinhoodSwapFixture {
     function test_Robinhood_UniV3_100_WethUsdg_ZeroMinOut_Refuses() public { _edgeZeroMinOut(0); }
     function test_Robinhood_UniV3_100_WethUsdg_ThreeHops_RefusedMaxHops() public { _threeHopRefused(0); }
     function test_Robinhood_Split_WethUsdg_UniV3Fee100AndFee500() public { _split(0, 1); }
+    function test_Robinhood_UniV3_100_WethUsdg_Permit2Door_SettlesAndPaysTheFee() public { _edgePermit2(0); }
+    function test_Robinhood_UniV3_100_WethUsdg_BestDoor_SettlesAndPaysTheFee() public { _edgeBest(0); }
 }
 
 contract SwapMatrixRobinhoodMega is RobinhoodSwapFixture {

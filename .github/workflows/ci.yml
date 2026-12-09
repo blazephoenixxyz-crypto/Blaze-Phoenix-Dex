@@ -658,7 +658,7 @@ jobs:
               PASSED=$(grep -oE '[0-9]+ tests passed' matrix.log | tail -n1 | grep -oE '^[0-9]+' || echo 0)
               SKIPPED=$(grep -oE '[0-9]+ skipped' matrix.log | tail -n1 | grep -oE '^[0-9]+' || echo 0)
               if [ "${PASSED:-0}" -gt 0 ] && [ "${SKIPPED:-0}" -eq 0 ]; then
-                grep -E "^  (GAS|SPENT|REFUSED|MEGA)" matrix.log | sed 's/^  //' > "gas-${SUITE}.tsv" || true
+                grep -E "^  (GAS|FEE|SPENT|REFUSED|MEGA)" matrix.log | sed 's/^  //' > "gas-${SUITE}.tsv" || true
                 exit 0
               fi
               echo "::error::${SUITE}: ${PASSED:-0} passed, ${SKIPPED:-0} skipped — the secret is missing or the suite skipped; this is not green"

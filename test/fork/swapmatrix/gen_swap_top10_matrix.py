@@ -164,6 +164,8 @@ def main():
             w(f"    function test_{name}_TwoHop_{label}() public {{ _twoHop({i}, {j}, {a}, {mid}, {b}); }}")
         i, j, label = extra["split"]
         w(f"    function test_{name}_Split_{label}() public {{ _split({i}, {j}); }}")
+        w(f"    function test_{name}_{cell_name(cells[0])}_Permit2Door_SettlesAndPaysTheFee() public {{ _edgePermit2(0); }}")
+        w(f"    function test_{name}_{cell_name(cells[0])}_BestDoor_SettlesAndPaysTheFee() public {{ _edgeBest(0); }}")
         w("}")
         # Mega
         w("")
