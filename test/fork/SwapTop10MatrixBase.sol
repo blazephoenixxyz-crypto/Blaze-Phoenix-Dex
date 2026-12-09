@@ -189,7 +189,7 @@ abstract contract SwapTop10MatrixBase is TokenSweepBase {
         vm.prank(USER);
         try router.swapExactIn(r, amt, 1, USER, block.timestamp) returns (uint256 o) { ok = true; sim = o; }
         catch (bytes memory e) { err = e; }
-        vm.revertToState(snap);
+        vm.revertToStateAndDelete(snap);
     }
 
     /// Runs one size cell; `dir` true is tA -> tB.
@@ -212,12 +212,12 @@ abstract contract SwapTop10MatrixBase is TokenSweepBase {
         uint256 exactOut; bool exactOk;
         uint256 snap = vm.snapshotState();
         try quoter.previewRouteExact(r, amt) returns (Route memory, uint256 x) { exactOut = x; exactOk = true; } catch {}
-        vm.revertToState(snap);
+        vm.revertToStateAndDelete(snap);
 
         uint256 direct; uint256 gDirect;
         snap = vm.snapshotState();
         (direct, gDirect) = _direct(c, tIn, amt);
-        vm.revertToState(snap);
+        vm.revertToStateAndDelete(snap);
 
         _fund(tIn, amt);
         uint256 before = IErc20SM(tOut).balanceOf(USER);
@@ -231,7 +231,10 @@ abstract contract SwapTop10MatrixBase is TokenSweepBase {
         assertTrue(exactOk, string.concat(tag, ": the exact door reverted on a route that settles"));
         assertLe(exactOut, out, string.concat(tag, ": exact door above the fill (FidelityMatrix.t.sol:170)"));
         assertLe((out - exactOut) * 10_000, exactOut, string.concat(tag, ": exact door > 1 bps under the fill (whitepaper-v2.3.1.md:1322)"));
+        // A one-leg route through a pool never beats that pool taken directly (the fee is on the input).
+        if (direct > 0) assertLe(out, direct, string.concat(tag, ": the Router beat the pool it routes through"));
         _assertEmpty(tIn, tOut, tag);
+        console2.log(string.concat("SPENT\t", tag), amt - IErc20SM(tIn).balanceOf(USER));
         _gasRow(tag, amt, out, exactOut, direct, gRouter, gDirect);
     }
 
@@ -359,7 +362,7 @@ abstract contract SwapTop10MatrixBase is TokenSweepBase {
         uint256 snap = vm.snapshotState();
         vm.prank(USER);
         uint256 sim = router.swapExactInNative{value: amt}(r, 1, USER, block.timestamp);
-        vm.revertToState(snap);
+        vm.revertToStateAndDelete(snap);
         uint256 before = IErc20SM(c.tB).balanceOf(USER);
         vm.prank(USER);
         uint256 g0 = gasleft();
@@ -460,7 +463,7 @@ abstract contract SwapTop10MatrixBase is TokenSweepBase {
                     catch (bytes memory e) {
                         _reds.push(string.concat(cells[i].dex, d == 0 ? "/AtoB/" : "/BtoA/", _sizeName(s), " ", _reason(e)));
                     }
-                    vm.revertToState(snap);
+                    vm.revertToStateAndDelete(snap);
                 }
             }
         }
