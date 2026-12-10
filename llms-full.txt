@@ -1617,11 +1617,11 @@ is given; the process, from receipt to Hall of Fame, is written down in
 
 ## Bounty programme
 
-**130,000,000 BZPX is allocated to Airdrop & Bounties** — 13% of a fixed
-1,000,000,000 supply, carved out of the token allocation to pay the people who
-read the protocol hard and use it for real. The pool is shared with
+**Awards are floors.** An award may be revised upward until the programme
+closes and settles; it is never revised downward, and a researcher does not need
+to ask for a revision. The programme is shared with
 [BlazePhoenix-Staking](https://github.com/blazephoenixxyz-crypto/Blaze-Phoenix-Staking);
-a finding against either protocol draws from it.
+a finding against either protocol is settled on the same terms.
 
 Three things stated up front, because a researcher deserves to decide with open
 eyes rather than discover the terms after doing the work:
