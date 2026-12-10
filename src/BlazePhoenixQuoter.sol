@@ -89,6 +89,7 @@ import {
     BlazePhoenixCore as BPC,
     Route, Hop, Leg, RoutePlan, QuoteCtx, MAX_HOPS, MAX_LEGS_PER_HOP
 } from "./BlazePhoenixCore.sol";
+import {MIN_SPLIT_IMPROVEMENT_PPM} from "./BlazePhoenixSolver.sol";
 
 interface ISolverQ {
     function findBestRoutePlan(address tIn, address tOut, uint256 amountIn)
@@ -128,6 +129,7 @@ interface IHubQ {
     function isBridgeToken(address t) external view returns (bool);
     function hookPaused(address h) external view returns (bool);
     function weth() external view returns (address);
+    function routerLive() external view returns (bool);
 }
 
 /// @dev The Router's primary door, declared here only so `abi.encodeCall` type-checks the
@@ -216,7 +218,8 @@ contract BlazePhoenixQuoter {
         uint8   topology;          // 0 = direct, 1 = one bridge (MAX_HOPS caps the depth)
         //                            (= hops - 1; was ALWAYS 0 until 2026-08-22)
         address bridgeUsed;
-        bool    canExecute;
+        bool    canExecute;        // for the venues' and the Router's state in this block; a token
+        //                            that pauses or blocks transfers is met only by the Router
     }
 
     struct BatchEntry {
@@ -228,6 +231,8 @@ contract BlazePhoenixQuoter {
 
     /// @notice Primary preview entry. Asks the Solver for the U-maximiser and
     ///         returns the full 𝒬(route) breakdown plus the fallback route.
+    ///         The fallback route comes without a verdict: ask `previewRoute` of it
+    ///         before sending it (here and in `previewPlanWithMinOut`).
     function previewPlan(address tIn, address tOut, uint256 amountIn)
         external view returns (Preview memory pv, Route memory fallbackRoute, bool hasFallback)
     {
@@ -239,7 +244,10 @@ contract BlazePhoenixQuoter {
 
     /// @notice Same as previewPlan but accepts a user-tightened minOut.
     ///         effectiveMinOut = max(userMinOut, ironFloor) — the user can
-    ///         only tighten the floor, never weaken it.
+    ///         only tighten the floor, never weaken it. It floors the NET delivery: the
+    ///         encode doors carry it as the call's minOut, so where a single hop into a
+    ///         bridge takes the fee off the output, a gross output less than one fee above
+    ///         ironFloor is refused (SHARED_QUANTITIES, `effectiveMinOut` at the encode doors).
     function previewPlanWithMinOut(
         address tIn, address tOut, uint256 amountIn, uint256 userMinOut
     ) external view returns (Preview memory pv, Route memory fallbackRoute, bool hasFallback) {
@@ -473,6 +481,23 @@ contract BlazePhoenixQuoter {
         (pv.topology, pv.bridgeUsed) = _classify(route, feeHop);
     }
 
+    /// @dev The Router's first entry refusal, `whenLive` (RouterE(2) while paused), asked of
+    ///      the Hub, which seats the Router and asks it (`Hub.routerLive`). Read tolerantly:
+    ///      live only on success with a 32-byte answer of exactly 1. A Hub with no code (the call
+    ///      succeeds with no data), one that reverts, or no Router seated reads as not live, and
+    ///      the preview still returns its numbers.
+    function _routerLive() private view returns (bool live) {
+        address h = address(hub);
+        bytes4 sel = IHubQ.routerLive.selector;
+        assembly ("memory-safe") {
+            let m := mload(0x40)
+            mstore(m, sel)
+            if staticcall(gas(), h, m, 4, m, 32) {
+                live := and(iszero(lt(returndatasize(), 32)), eq(mload(m), 1))
+            }
+        }
+    }
+
     /// @dev True when the Router refuses `route` before it moves a token. Its SHAPE first,
     ///      the RouterE(3) checks of `Router._swap` and `Router._execute` in their order: at
     ///      least one hop (until 2026-10-27 the loop below never ran on zero hops and an empty
@@ -497,6 +522,7 @@ contract BlazePhoenixQuoter {
     ///      WETH (BPC.nativeMapVerified), and a native leg naming no WETH side is
     ///      refused, as the Router refuses it with RouterE(8) (seal 2026-10-21).
     function _hookRefusedIn(Route memory route) private view returns (bool) {
+        if (!_routerLive()) return true;                          // Router: whenLive, RouterE(2)
         uint256 n = route.hops.length;
         if (n == 0 || n > MAX_HOPS) return true;                  // Router: no hops, MAX_HOPS
         bool sawHooked;
@@ -618,13 +644,17 @@ contract BlazePhoenixQuoter {
         revert QuoteDeltas(a0, a1);
     }
 
-    /// @dev The deltas a quote callback reverted with, or (0, 0) when `reason` is not that
-    ///      payload. The tag tells our payload apart from a pool's own revert data; it does
-    ///      not authenticate the pool, which can call the callback with any deltas (the
-    ///      QuoterV2 trust model). (0, 0) is no quote under both callers' sign checks.
-    function _ownDeltas(bytes memory reason) private pure returns (int256 d0, int256 d1) {
-        if (reason.length != 68) return (0, 0);
-        if (bytes4(reason) != QuoteDeltas.selector) return (0, 0);
+    /// @dev Whether the venue SPOKE, and the deltas it spoke: `own` when `reason` is the
+    ///      payload a quote callback reverted with, its deltas with it; (false, 0, 0) for any
+    ///      other revert data. The one producer of the difference between a venue that was read
+    ///      and pays nothing (own, with no output: the answer is 0) and a venue that could not
+    ///      be asked (not own: `_priceLeg` keeps the plan's point). The tag tells our payload
+    ///      apart from a pool's own revert data; it does not authenticate the pool, which can
+    ///      call the callback with any deltas (the QuoterV2 trust model).
+    function _ownDeltas(bytes memory reason) private pure returns (bool own, int256 d0, int256 d1) {
+        if (reason.length != 68) return (false, 0, 0);
+        if (bytes4(reason) != QuoteDeltas.selector) return (false, 0, 0);
+        own = true;
         assembly { d0 := mload(add(reason, 36)) d1 := mload(add(reason, 68)) }
     }
 
@@ -656,22 +686,24 @@ contract BlazePhoenixQuoter {
     }
 
     /// @notice Exact-in dry-run on a concentrated pool (V3/Algebra family).
-    ///         Returns the pool-computed output; 0 if the pool refused.
+    ///         Returns the pool-computed output and whether the pool spoke (`_ownDeltas`):
+    ///         (0, true) is a pool that ran the swap and pays nothing, (0, false) one that
+    ///         refused the dry-run.
     function _simConc(address pool, bool zfo, uint256 amtIn)
-        internal returns (uint256 out)
+        internal returns (uint256 out, bool spoke)
     {
-        if (amtIn == 0 || amtIn > uint256(type(int256).max)) return 0;
+        if (amtIn == 0 || amtIn > uint256(type(int256).max)) return (0, false);
         uint160 limit = zfo ? BPC.MIN_SQRT_PRICE_PLUS_ONE
                             : BPC.MAX_SQRT_PRICE_MINUS_ONE;
         try IConcPoolQ(pool).swap(address(this), zfo, int256(amtIn), limit, "")
             returns (int256, int256)
         {
-            return 0; // cannot happen: we never pay; treat as no-quote
+            return (0, false); // cannot happen: we never pay; treat as no-quote
         } catch (bytes memory reason) {
-            (int256 a0, int256 a1) = _ownDeltas(reason); // (0, 0) unless it is our payload
+            int256 a0; int256 a1;
+            (spoke, a0, a1) = _ownDeltas(reason);
             int256 recv = zfo ? a1 : a0;
-            if (recv >= 0) return 0;
-            out = uint256(-recv);
+            if (recv < 0) out = uint256(-recv);
         }
     }
 
@@ -724,18 +756,64 @@ contract BlazePhoenixQuoter {
     function unlockCallback(bytes calldata data) external returns (bytes memory) {
         address mgr = hub.v4PoolManager();
         if (msg.sender != mgr) revert QuoterE(6);
-        (IV4Q.V4PoolKey memory key, bool zfo, uint256 amt)
-            = abi.decode(data, (IV4Q.V4PoolKey, bool, uint256));
+        // `lim` is zero for every leg but a price-limited one (`BPC.v4Limit`): its tick with bit
+        // 255 set, as `Router._execV4Amt` encodes it, with the hop's window bar and the leg's floor.
+        (IV4Q.V4PoolKey memory key, bool zfo, uint256 amt, uint256 lim, uint256 bar, uint256 floor)
+            = abi.decode(data, (IV4Q.V4PoolKey, bool, uint256, uint256, uint256, uint256));
+        // Neither leg goes past its reach (I-V4-REACH), as `BPC.v4Fill` runs them.
+        (int256 ow, int256 rc) = lim == 0
+            ? _v4Swap(mgr, key, zfo, amt, _v4FarSqrt(mgr, key, zfo))
+            : _v4Rounds(mgr, key, zfo, amt, [lim, bar, floor]);
+        if (zfo) revert QuoteDeltas(ow, rc);
+        revert QuoteDeltas(rc, ow);
+    }
+
+    /// @dev The limit of an exact leg's one swap, as `BPC.v4Fill` takes it (I-V4-REACH): the stop
+    ///      of one `BPC.v4Window` V4_WALK_DEEP_STEPS bitmap words wide, from the tick the pool is
+    ///      at when the dry run runs.
+    function _v4FarSqrt(address mgr, IV4Q.V4PoolKey memory key, bool zfo) private view returns (uint160 far) {
+        (far, , ) = BPC.v4Window(
+            mgr, BPC.computeV4PoolId(key.currency0, key.currency1, key.fee, key.tickSpacing, key.hooks),
+            key.fee, key.tickSpacing * 256, zfo, zfo ? BPC.V4_MIN_TICK : BPC.V4_MAX_TICK);
+    }
+
+    /// @dev One exact-input V4 swap of `amt` up to the sqrt price `limit`, inside the unlock:
+    ///      the pool's deltas, the side the swap owes (negative) and the side it receives.
+    function _v4Swap(address mgr, IV4Q.V4PoolKey memory key, bool zfo, uint256 amt, uint160 limit)
+        private returns (int256 ow, int256 rc)
+    {
         IV4Q.SwapParams memory p = IV4Q.SwapParams({
             zeroForOne:        zfo,
             amountSpecified:   -int256(amt),   // negative = exact input (V4)
-            sqrtPriceLimitX96: zfo ? BPC.MIN_SQRT_PRICE_PLUS_ONE
-                                   : BPC.MAX_SQRT_PRICE_MINUS_ONE
+            sqrtPriceLimitX96: limit
         });
         int256 bd = IV4Q(mgr).swap(key, p, "");
         int256 d0 = int256(int128(bd >> 128));
         int256 d1 = int256(int128(bd));
-        revert QuoteDeltas(d0, d1);
+        (ow, rc) = zfo ? (d0, d1) : (d1, d0);
+    }
+
+    /// @dev Where a price-limited leg stops, as the Router stops it: the quote-side text of
+    ///      `BPC.v4Fill`, window by window on the same reads (`BPC.v4Window`,
+    ///      `BPC.v4ValueAt`). A window that pays out nothing ends the leg; up to `floor` one that
+    ///      pays goes on; past it a window must pay at least `bar` above what its input is worth
+    ///      at the limit price. Returns the summed
+    ///      deltas: what the leg owes (negative) and what it receives. `g` carries the leg's
+    ///      terms: [0] its limit tick, [1] the window bar, [2] the floor.
+    function _v4Rounds(address mgr, IV4Q.V4PoolKey memory key, bool zfo, uint256 amt, uint256[3] memory g)
+        private returns (int256 owe, int256 recv)
+    {
+        bytes32 pid = BPC.computeV4PoolId(key.currency0, key.currency1, key.fee, key.tickSpacing, key.hooks);
+        for (uint256 n; n < BPC.V4_WALK_DEEP_STEPS; ++n) {
+            (uint160 stop, uint160 limSqrt, uint24 fee) =
+                BPC.v4Window(mgr, pid, key.fee, key.tickSpacing, zfo, int24(uint24(g[0])));
+            if (stop == 0) break;
+            (int256 t, int256 o) = _v4Swap(mgr, key, zfo, amt - uint256(-owe), stop);
+            owe += t;
+            recv += o;
+            if (uint256(-owe) >= amt || stop == limSqrt) break;
+            if (o <= 0 || (uint256(-owe) >= g[2] && uint256(o) < BPC.v4ValueAt(uint256(-t), fee, limSqrt, zfo) + g[1])) break;
+        }
     }
 
     /// @notice Exact-in dry-run on a V4 pool via unlock+revert. Mirrors the
@@ -744,18 +822,21 @@ contract BlazePhoenixQuoter {
     ///         for delta-altering hooks and for paused hooks that run in the
     ///         swap. Returns 0 when the dry-run cannot
     ///         speak (caller falls back to the plan-time approximation).
-    function _simV4(Leg memory leg, address tokenIn, uint256 amtIn)
-        internal returns (uint256 out)
+    ///         `w` carries a price-limited fill's terms in and its input out: [0] the limit
+    ///         (zero: one swap to the extreme price, `w` unread past it), [1] the window bar,
+    ///         [2] the floor, [3] written with what the fill took.
+    function _simV4(Leg memory leg, address tokenIn, uint256 amtIn, uint256[4] memory w)
+        internal returns (uint256 out, bool spoke)
     {
-        if (amtIn == 0 || amtIn > uint256(uint128(type(int128).max))) return 0;
+        if (amtIn == 0 || amtIn > uint256(uint128(type(int128).max))) return (0, false);
         address mgr = hub.v4PoolManager();
-        if (mgr == address(0)) return 0;
-        if (leg.hooks != address(0) && BPC.hookAltersDeltas(leg.hooks)) return 0;
+        if (mgr == address(0)) return (0, false);
+        if (leg.hooks != address(0) && BPC.hookAltersDeltas(leg.hooks)) return (0, false);
         // The sieve's second arm, as Router._execV4Amt asks it (RouterE(9)): a hook that
         // runs in the swap and that the Hub holds paused is refused, not dry-run (H13).
-        if (BPC.hookRunsInSwap(leg.hooks) && hub.hookPaused(leg.hooks)) return 0;
+        if (BPC.hookRunsInSwap(leg.hooks) && hub.hookPaused(leg.hooks)) return (0, false);
         address tokenOther = address(uint160(uint256(leg.auxId)));
-        if (tokenOther == address(0)) return 0;
+        if (tokenOther == address(0)) return (0, false);
         // Native pool: address(0) takes the side that IS the canonical WETH, asked of the
         // Router through the Hub - the Router's own producer (BPC.nativeMapVerified) on the
         // Router's own WETH, so the key priced here is the key `_execV4Amt` settles. Derived
@@ -764,27 +845,29 @@ contract BlazePhoenixQuoter {
         // (#52, seal 2026-10-21); such a leg is unquotable here.
         if (leg.kind == BPC.KIND_V4_NATIVE) {
             (tokenIn, tokenOther) = BPC.nativeMapVerified(tokenIn, tokenOther, hub.weth());
-            if (tokenIn == address(0) && tokenOther == address(0)) return 0;
+            if (tokenIn == address(0) && tokenOther == address(0)) return (0, false);
         }
         (address c0, address c1) = BPC.sortTokens(tokenIn, tokenOther);
         // Parity with the Router's BPX-2026-009 refusals: a leg whose direction is not
         // the direction of its tokens, or that names a pool its key does not derive
         // to, is unquotable, so preview and execution agree.
-        if (leg.zeroForOne != (tokenIn == c0)) return 0;
-        if (leg.pool != address(uint160(uint256(BPC.computeV4PoolId(c0, c1, leg.fee, leg.tickSpacing, leg.hooks))))) return 0;
+        if (leg.zeroForOne != (tokenIn == c0)) return (0, false);
+        if (leg.pool != address(uint160(uint256(BPC.computeV4PoolId(c0, c1, leg.fee, leg.tickSpacing, leg.hooks))))) return (0, false);
         IV4Q.V4PoolKey memory key = IV4Q.V4PoolKey({
             currency0: c0, currency1: c1, fee: leg.fee,
             tickSpacing: leg.tickSpacing, hooks: leg.hooks
         });
-        try IV4Q(mgr).unlock(abi.encode(key, leg.zeroForOne, amtIn))
+        try IV4Q(mgr).unlock(abi.encode(key, leg.zeroForOne, amtIn, w[0], w[1], w[2]))
             returns (bytes memory)
         {
-            return 0;
+            return (0, false);
         } catch (bytes memory reason) {
-            (int256 d0, int256 d1) = _ownDeltas(reason);
+            int256 d0; int256 d1;
+            (spoke, d0, d1) = _ownDeltas(reason);
+            int256 ow = leg.zeroForOne ? d0 : d1;
+            if (ow < 0) w[3] = uint256(-ow);
             int256 rv = leg.zeroForOne ? d1 : d0;
-            if (rv <= 0) return 0;
-            out = uint256(rv);
+            if (rv > 0) out = uint256(rv);
         }
     }
 
@@ -840,8 +923,9 @@ contract BlazePhoenixQuoter {
     }
 
     /// @notice The same execution-grade re-pricing as `previewPlanExact`, for a route built
-    ///         off-chain instead of by the Solver: the only way to quote Gate legs (kind 9),
-    ///         which the Solver never plans and the best door refuses. Call via eth_call.
+    ///         off-chain instead of by the Solver. Gate legs (kind 9) are priced here through the
+    ///         wrapper's adapter (Core.gateQuote); the Solver plans the Gate's live wrappers too
+    ///         (Core.discoverWithGate) and the best door settles them. Call via eth_call.
     ///         A concentrated leg the dry-run cannot ask is priced on the route's own
     ///         `expectedOut`, capped at it: here that is the caller's number, not the Solver's.
     function previewRouteExact(Route memory route, uint256 amountIn)
@@ -878,7 +962,7 @@ contract BlazePhoenixQuoter {
         // THE FEE WALK (`_walk`): the same walk as `_fundedOut`, here with the fee only
         // where the Router takes it on two hops or more (a single hop takes its deduction below),
         // and writing each hop's and leg's figures into the returned route.
-        uint256 walkOut = _walk(route, amountIn, feeHop, feeOnOut || route.hops.length == 1, true, false);
+        uint256 walkOut = _walk(route, amountIn, feeHop, feeOnOut || route.hops.length == 1, true, 0);
         // The route keeps the POOL-MATH attestation: totalOut/singleOut are
         // what the Router compares realised leg output against, and the fee is
         // the Router's own deduction on the way out — exactly as `_pack` reads
@@ -908,8 +992,8 @@ contract BlazePhoenixQuoter {
         // off the output only on a direct route INTO a bridge; a direct route whose input is a
         // bridge, or that touches none, pays on its INPUT (`_chargeHopFee`, rounded up) and the
         // venue prices what is left. `_fundedOut` funds the returned route exactly as the Router
-        // will and prices it on the venues, and answers `type(uint256).max` where the calendar
-        // puts the fee on the output: the calendar's answer, read once, for every route.
+        // will and prices it on the venues, and takes the fee off the output where the calendar
+        // puts it there: the calendar's answer, read once, for every route.
         //
         // THE DEDUCTION FOLLOWS THE CALENDAR (Base fork, USDC->DAI 10k at block 49800000,
         // 2026-11-13). Until then a single hop was deducted on its output whatever the calendar
@@ -925,11 +1009,14 @@ contract BlazePhoenixQuoter {
         // figure is the same walk.
         // A walk that funded nothing promises 0 whatever a second walk says (the min below), so
         // no venue is asked again: over a route `_walk` zeroed, hop 0 would ask for 0.
-        uint256 funded = walkOut == 0 ? 0 : _fundedOut(route, amountIn);
-        exactOut = funded != type(uint256).max
-            ? walkOut // input-charged: the fee came off in `_walk`, or `funded` bounds below
-            : walkOut - BPC.mulDivUp(walkOut, BPC.PROTOCOL_FEE_BPS, BPC.BPS);
-        if (funded < exactOut) exactOut = funded;
+        //
+        // THE FIGURE IS FOR THE BYTES HANDED BACK (R1, 2026-12-09). The route above carries what
+        // the walk measured and two things it did not: the caller's floor, rescaled, and the
+        // caller's leg weights. The Router reads both, and refused 42 of 85 blind draws the door
+        // had priced: the floor over what the venues pay (RouterE(5)), a leg whose share buys
+        // nothing (RouterE(8)). So the funded walk is the ASKED one, on every calendar: 0 where
+        // the Router would stop the returned route, and a route it stops has no figure.
+        exactOut = walkOut == 0 ? 0 : _fundedOut(route, amountIn, walkOut);
         // Q3 AT THE EXACT DOORS (W3-F2, Luis_MZ, bounty). A leg the Router refuses (RouterE(9)
         // hook, RouterE(11) key, RouterE(8) native side) falls back to the plan's claim in
         // `_priceLeg`, and that claim was returned as execution-grade. Asked of `_pack`'s own
@@ -968,30 +1055,63 @@ contract BlazePhoenixQuoter {
     ///      `BPC.feeCalendar`, as `Router._execute` (`feeOnOut` for a direct route into a bridge,
     ///      else the first hop whose input is a bridge, else every hop), the same base
     ///      (hop 0: the order capped by the committed legs; later hops: what arrived), the same
-    ///      round-up, the same pro-rata funding of the legs. `type(uint256).max` when the fee is
-    ///      taken off the output, where the caller's deduction is already the Router's.
-    function _fundedOut(Route memory route, uint256 amountIn) private returns (uint256) {
+    ///      round-up, the same pro-rata funding of the legs. The exact door's net figure:
+    ///          0                              where the asked walk w is 0 (the Router stops the route)
+    ///          walkOut - ceil(walkOut * fee)  where the calendar takes the fee off the output
+    ///          min(walkOut, w)                where it takes it on an input (already off in `_walk`)
+    ///      The calendar is read as the calendar, never off the figure: a funded figure of
+    ///      uint256.max is a figure (EQ-S; until 2026-12-10 it read as "fee on the output").
+    ///      Asked (`_walk`'s `ask`), so 0 on either calendar where the Router refuses the route:
+    ///      E(route, a) != 0 only if the Router settles these bytes at (a, E). The route is the
+    ///      one `_exact` has just written, so a leg funded with exactly what it was written at
+    ///      keeps the venue's answer of that walk (`ask == 2`): same leg, same input, same call.
+    function _fundedOut(Route memory route, uint256 amountIn, uint256 walkOut) private returns (uint256) {
         uint256 n = route.hops.length;
         // The Router's calendar, `BPC.feeCalendar` (no hop: no question asked, nothing charged).
         (uint256 feeHop, bool feeOnOut) =
             this.feeCalendarOf(route.hops, n == 0 ? address(0) : route.hops[n - 1].tokenOut);
-        if (feeOnOut) return type(uint256).max;
-        return _walk(route, amountIn, feeHop, false, false, false);
+        uint256 w = _walk(route, amountIn, feeHop, feeOnOut, false, 2);
+        if (w == 0) return 0;
+        if (feeOnOut) return walkOut - BPC.mulDivUp(walkOut, BPC.PROTOCOL_FEE_BPS, BPC.BPS);
+        return w < walkOut ? w : walkOut;
     }
 
     /// @dev Whether the Router settles `route` at `minOut` in this state (G7 base midtail-3:4):
     ///      each of its measured-output refusals, the delivery under the floor the bytes carry
     ///      (net of the fee, on the output too), the per-leg floor and the hop budget, asked of
-    ///      the venues' dry-run on every fee calendar. `_fundedOut`'s `type(uint256).max` answers
-    ///      `_exact` ("the walk you ran is the funded one"); here no walk had run, and the
-    ///      sentinel read as "settles" asked no venue on a direct route into a bridge.
+    ///      the venues' dry-run on every fee calendar. With them two refusals the bytes decide
+    ///      alone (R1): the route's own floor against what the venues pay, before the fee on the
+    ///      output (`Router._execute`, `outCap < effMin`), and a pair leg funded with something
+    ///      that buys nothing (`Router._execPairAmt`), both asked in `_walk`. Asked of the walk itself: `_fundedOut`
+    ///      answers `_exact` against a walk already run; here none had run.
     function _settles(Route memory route, uint256 amountIn, uint256 minOut) private returns (bool) {
         uint256 n = route.hops.length;
         (uint256 feeHop, bool feeOnOut) =
             this.feeCalendarOf(route.hops, n == 0 ? address(0) : route.hops[n - 1].tokenOut);
-        uint256 w = _walk(route, amountIn, feeHop, feeOnOut, false, true);
+        uint256 w = _walk(route, amountIn, feeHop, feeOnOut, false, 1);
         if (feeOnOut) w -= BPC.mulDivUp(w, BPC.PROTOCOL_FEE_BPS, BPC.BPS);
         return w >= minOut;
+    }
+
+    /// @dev A hop of exact legs, funded as `_walk` funds it: each leg takes its declared share of
+    ///      `carry` and is walked by `_walkLeg`. Returns the hop's output, the sum of the legs'
+    ///      bounds and how many legs carry one. `bounded == type(uint256).max` is the refusal
+    ///      (a leg the Router would stop, `_refused`): a count of legs never reaches it, so no
+    ///      sum is read as a refusal. Out of `_walk`'s frame for the stack of the other code generations.
+    function _fundExact(
+        uint256[6] memory acc, Hop memory hop, uint256 carry, uint256 legSum, bool write, uint256 ask
+    ) private returns (uint256 hopOut, uint256 hopBound, uint256 bounded) {
+        for (uint256 l; l < hop.legs.length; l++) {
+            Leg memory leg = hop.legs[l];
+            uint256 legIn = legSum == 0 ? 0 : BPC.mulDiv(leg.amountIn, carry, legSum);
+            (uint256 legOut, uint256 bound) = _walkLeg(acc, leg, hop, legIn, write, ask);
+            if (_refused(legOut, bound)) return (0, 0, type(uint256).max);
+            if (bound != 0) {
+                hopBound += bound;
+                ++bounded;
+            }
+            hopOut += legOut;
+        }
     }
 
     /// @dev THE FEE WALK, the one producer of the exact door's funded figure and of `_settles`'s:
@@ -1016,17 +1136,17 @@ contract BlazePhoenixQuoter {
     ///      producers (`BPC.wImp` on the impact the frame measures, `BPC.legShaveBps` on the
     ///      bytes' amounts), over every hop: the door holds no floor constant of its own.
     function _walk(
-        Route memory route, uint256 amountIn, uint256 feeHop, bool feeOnOut, bool write, bool ask
+        Route memory route, uint256 amountIn, uint256 feeHop, bool feeOnOut, bool write, uint256 ask
     ) private returns (uint256 carry) {
         carry = amountIn;
         // The protocol floor's accumulators, in memory for the stack: [0] the route's impact
         // (`BPC.wImp` summed over every leg), [1] the hop's base (the last hop's stays), [2] the
         // hop holds a blind leg (`Router._execute`'s `hopBlind`), reset with [1].
-        uint256[3] memory acc;
+        // [3..5] the frame referents of a price-limited hop's leg under `ask` (`_askLeg`).
+        uint256[6] memory acc;
         for (uint256 h; h < route.hops.length; h++) {
             Hop memory hop = route.hops[h];
-            uint256 legSum;
-            for (uint256 l; l < hop.legs.length; l++) legSum += hop.legs[l].amountIn;
+            uint256 legSum = _legSum(hop);
             if (BPC.paysOnInput(h, feeHop, feeOnOut)) {
                 uint256 fee = BPC.mulDivUp(h == 0 && carry > legSum ? legSum : carry, BPC.PROTOCOL_FEE_BPS, BPC.BPS);
                 if (fee >= carry) {
@@ -1040,19 +1160,26 @@ contract BlazePhoenixQuoter {
             uint256 hopBound;
             uint256 bounded;
             (acc[1], acc[2]) = (0, 0);
-            for (uint256 l; l < hop.legs.length; l++) {
-                Leg memory leg = hop.legs[l];
-                uint256 legIn = legSum == 0 ? 0 : BPC.mulDiv(leg.amountIn, carry, legSum);
-                (uint256 legOut, uint256 bound) = _walkLeg(acc, leg, hop, legIn, write, ask);
-                if (bound == type(uint256).max) return 0;
-                if (bound != 0) {
-                    hopBound += bound;
-                    ++bounded;
-                }
-                hopOut += legOut;
+            // A PRICE-LIMITED HOP (first leg carries `BPC.v4Limit`, exact legs behind it) is
+            // funded as the Router funds its bytes (`_fundLimited`): the limited leg fills by
+            // windows out of the hop's whole input and the exact legs share what it leaves.
+            // Under `write` the legs are first written at their shares (`_writeShares`), and
+            // the funding reads the written bytes, the ones the Router will be handed.
+            if (hop.legs.length >= 2 && _limited(hop.legs[0])) {
+                if (write) _writeShares(acc, hop, carry, legSum);
+                (hopOut, hopBound, bounded) = _fundLimited(acc, hop, carry, h == 0, ask);
+            } else {
+                (hopOut, hopBound, bounded) = _fundExact(acc, hop, carry, legSum, write, ask);
             }
+            if (bounded == type(uint256).max) return 0;
+            // THE HOP BUDGET, IN WHOLE NUMBERS (2026-12-09). The Router's question is
+            // `hopGot + slack < hopBound` over the integers. The slack is one average leg's and
+            // never above `hopBound`, so the difference below is total over uint256 and the same
+            // inequality; the sum is not, and since the exact door asks (R1) both of its terms can
+            // be the caller's own claim: it left uint256 and the door answered with a panic
+            // (test/QuoterHopBudgetInWholeNumbers.t.sol).
             if (hopBound != 0
-                && hopOut + BPC.mulDiv(hopBound / bounded, BPC.BPS - BPC.LEG_FLOOR_BPS, BPC.BPS) < hopBound) return 0;
+                && hopOut < hopBound - BPC.mulDiv(hopBound / bounded, BPC.BPS - BPC.LEG_FLOOR_BPS, BPC.BPS)) return 0;
             // A BLIND LEG, as the Router reads it: off the last hop it is refused; on it the
             // hop's declared figure anchors the floor when it is the larger. Read before
             // `write` replaces it: the Router reads the bytes' figure.
@@ -1063,22 +1190,123 @@ contract BlazePhoenixQuoter {
             if (write) (hop.amountIn, hop.expectedOut) = (carry, hopOut);
             carry = hopOut;
         }
-        if (ask && carry < BPC.mulDivUp(
-            acc[1], _routeFloorBps(route.hops, acc[0]), BPC.BPS)) return 0;
+        // The route floors, as `Router._execute` reads them against what the venues paid: the
+        // bytes' own (`singleOutFloor`) and the protocol's. A hop past 2**128 has no share
+        // (`_routeFloorBps`): refused here, never a panic of the door.
+        if (ask != 0) {
+            uint256 floorBps = _routeFloorBps(route.hops, acc[0]);
+            if (floorBps > BPC.BPS || carry < route.singleOutFloor) return 0;
+            if (carry < BPC.mulDivUp(
+                acc[1], floorBps, BPC.BPS)) return 0;
+        }
     }
 
     /// @dev One leg of `_walk` at `legIn`, out of the walk's frame for the stack: priced, asked
     ///      where `ask` (`bound` is `_askLeg`'s, 0 where not asked) and written where `write`,
-    ///      never once the bound refuses it.
-    function _walkLeg(uint256[3] memory acc, Leg memory leg, Hop memory hop, uint256 legIn, bool write, bool ask)
+    ///      never once the bound refuses it. A refused leg is the pair (0, uint256.max), which
+    ///      no answered leg is (`_refused`).
+    ///      `ask == 2`: the bytes are this door's own writing (`_fundedOut`), and a leg funded
+    ///      with exactly its written amount reads the answer written beside it; any other
+    ///      funding asks the venue.
+    function _walkLeg(uint256[6] memory acc, Leg memory leg, Hop memory hop, uint256 legIn, bool write, uint256 ask)
         private returns (uint256 legOut, uint256 bound)
     {
-        legOut = _priceLeg(leg, hop.tokenIn, hop.tokenOut, legIn);
-        if (ask) {
-            bound = _askLeg(acc, leg, hop, legIn, legOut);
-            if (bound == type(uint256).max) return (legOut, bound);
+        legOut = ask == 2 && legIn == leg.amountIn
+            ? leg.expectedOut : _priceLeg(leg, hop.tokenIn, hop.tokenOut, legIn);
+        if (ask != 0) {
+            // `Router._execPairAmt` refuses a pair leg whose input buys nothing (RouterE(8)); a
+            // leg funded with nothing is skipped (`_execScaled`). Read at `legIn`, the Router's
+            // funding, never at the bytes' amount: the fee can leave a 1-wei share unfunded.
+            if (legIn != 0 && legOut == 0 && BPC.kindHas(leg.kind, BPC.A_RESERVES)) return (0, type(uint256).max);
+            bound = _askLeg(acc, leg, hop, legIn);
+            if (_underFloor(legOut, bound)) return (0, type(uint256).max);
         }
         if (write) (leg.amountIn, leg.expectedOut) = (legIn, legOut);
+    }
+
+    /// @dev THE LEG FLOOR, as `Router._execScaled` asks it of what a leg delivered:
+    ///          refused(out, bound)  <=>  out < ceil(bound * LEG_FLOOR_BPS / BPS)
+    ///      A leg with no bound is never refused (the right side is 0).
+    function _underFloor(uint256 legOut, uint256 bound) private pure returns (bool) {
+        return legOut < BPC.mulDivUp(bound, BPC.LEG_FLOOR_BPS, BPC.BPS);
+    }
+
+    /// @dev A REFUSAL IS NOT A FIGURE (EQ-S, 2026-12-10). `_walkLeg` reports a refused leg as the
+    ///      pair (0, uint256.max). The pair is under the leg floor (`_underFloor`, 0 < the floor
+    ///      of the largest bound, LEG_FLOOR_BPS being above 0) and every answered leg is at or
+    ///      over it, so no answered leg is this pair, whatever it claims and whatever the venue
+    ///      pays. Read off the bound alone, a leg funded in full that claimed uint256.max was a
+    ///      refusal (test/QuoterHopBudgetInWholeNumbers.t.sol).
+    function _refused(uint256 legOut, uint256 bound) private pure returns (bool) {
+        return bound == type(uint256).max && legOut == 0;
+    }
+
+    /// @dev A hop's commitment, as `Router._legSum` reads it: the sum of its exact legs' inputs.
+    ///      A price-limited leg fills out of the hop's whole input and is left out.
+    function _legSum(Hop memory hop) private pure returns (uint256 c) {
+        for (uint256 l; l < hop.legs.length; l++) if (!_limited(hop.legs[l])) c += hop.legs[l].amountIn;
+    }
+
+    /// @dev Whether `leg` carries a price limit (`BPC.v4Limit`).
+    function _limited(Leg memory leg) private pure returns (bool on) {
+        (on, ) = BPC.v4Limit(leg.auxId);
+    }
+
+    /// @dev A price-limited hop as `_walk` writes it: every leg at its share of `carry` over the
+    ///      exact legs' sum, the limited first leg's never above `carry`, each with the venue's
+    ///      dry-run at that share. The exact legs still sum to `carry`, less at most a wei per
+    ///      leg, so the hop's commitment is what any hop's is.
+    function _writeShares(uint256[6] memory acc, Hop memory hop, uint256 carry, uint256 legSum) private {
+        for (uint256 l; l < hop.legs.length; l++) {
+            uint256 legIn = legSum == 0 ? 0 : BPC.mulDiv(hop.legs[l].amountIn, carry, legSum);
+            if (l == 0 && legIn > carry) legIn = carry;
+            _walkLeg(acc, hop.legs[l], hop, legIn, true, 0);
+        }
+    }
+
+    /// @dev A price-limited hop funded from `carry` as the Router funds its bytes, term by term:
+    ///      the commitment (`_legSum`) and, at the first hop, its cap; the limited leg's floor,
+    ///      its share of the input; the window bar, MIN_SPLIT_IMPROVEMENT_PPM of what the exact
+    ///      legs declare (`Router._v4Bar`); the fill by windows on the pool itself (`_simV4`,
+    ///      `_v4Rounds`); and the exact legs on what is left, each at its share
+    ///      (`Router._carry`). Under `ask` each leg is asked on the Router's referents
+    ///      (`_askLeg`). Returns the hop's output and `_walk`'s bound sums, the count
+    ///      `type(uint256).max` at the first leg the Router would refuse (as `_fundExact`).
+    function _fundLimited(uint256[6] memory acc, Hop memory hop, uint256 carry, bool first, uint256 ask)
+        private returns (uint256 hopOut, uint256 hopBound, uint256 bounded)
+    {
+        uint256 s = _legSum(hop);
+        if (first && carry > s) carry = s;
+        if (s == 0) s = 1;
+        uint256[4] memory w = _limitedTerms(hop, carry, s);
+        (hopOut, ) = _simV4(hop.legs[0], hop.tokenIn, carry, w);
+        if (ask != 0) {
+            (acc[3], acc[4], acc[5]) = (w[2], w[3] < w[2] ? w[3] : w[2], w[2] == 0 ? 1 : w[2]);
+            hopBound = _askLeg(acc, hop.legs[0], hop, w[3]);
+            if (_underFloor(hopOut, hopBound)) return (0, 0, type(uint256).max);
+            if (hopBound != 0) bounded = 1;
+        }
+        for (uint256 i = 1; i < hop.legs.length; i++) {
+            if (ask != 0) (acc[3], acc[4], acc[5]) = (BPC.mulDiv(hop.legs[i].amountIn, carry, s), carry - w[3], carry);
+            (uint256 legOut, uint256 bound) =
+                _walkLeg(acc, hop.legs[i], hop, BPC.mulDiv(hop.legs[i].amountIn, carry - w[3], s), false, ask);
+            if (_refused(legOut, bound)) return (0, 0, type(uint256).max);
+            if (bound != 0) { hopBound += bound; ++bounded; }
+            hopOut += legOut;
+        }
+        acc[5] = 0;
+    }
+
+    /// @dev The terms a price-limited hop's first leg fills under, out of `_fundLimited`'s frame
+    ///      for the stack: [0] its limit tick with bit 255 set, [1] the window bar, [2] its
+    ///      floor (its share of `carry` over the commitment `s`); [3] is `_simV4`'s to write.
+    function _limitedTerms(Hop memory hop, uint256 carry, uint256 s) private pure returns (uint256[4] memory w) {
+        Leg[] memory legs = hop.legs;
+        (, int24 tick) = BPC.v4Limit(legs[0].auxId);
+        w[0] = (uint256(1) << 255) | uint256(uint24(tick));
+        for (uint256 i = 1; i < legs.length; i++) w[1] += legs[i].expectedOut;
+        w[1] = BPC.mulDiv(w[1], MIN_SPLIT_IMPROVEMENT_PPM, 1_000_000);
+        w[2] = BPC.mulDiv(legs[0].amountIn, carry, s);
     }
 
     /// @dev The hops from `h` on, which a fee that ate the carry left unfunded: every
@@ -1094,35 +1322,44 @@ contract BlazePhoenixQuoter {
 
     /// @dev One leg under `ask`, as the Router asks it. The bound `Router._execScaled` holds it
     ///      to: the attestation at `legIn`, never under MIN_QUOTE_COVERAGE_BPS of the frame's
-    ///      quote (`_frameQuote`); a venue paying under its LEG_FLOOR_BPS share is refused (max:
-    ///      a bound that large is refused as well). And the leg's protocol-floor terms into
+    ///      quote (`_frameQuote`); the bound itself, never a signal (the floor is asked of it
+    ///      by the caller, `_underFloor`). And the leg's protocol-floor terms into
     ///      `_walk`'s accumulators: its `BPC.wImp` share of the route's impact, its share of the
     ///      hop's base (the frame quote, or the bound where the frame prices none: there no lift
     ///      moves the bound, the covered share of 0 being 0) and its squared amount; and into
     ///      acc[2] whether it is blind as `Router._execute` reads it (`hopBlind`: funded, with
     ///      no attestation and no frame quote).
-    function _askLeg(uint256[3] memory acc, Leg memory leg, Hop memory hop, uint256 legIn, uint256 legOut)
+    ///      In a price-limited hop (`acc[5] != 0`) the referents are the Router's: the frame is
+    ///      measured at `acc[3]` (the limited leg's floor, an exact leg's share of the hop's
+    ///      whole input) and its quote carried to what the leg is funded with, `acc[4]` over
+    ///      `acc[5]` (`Router._carry`); the attestation reads `legIn`, never past `acc[3]`.
+    function _askLeg(uint256[6] memory acc, Leg memory leg, Hop memory hop, uint256 legIn)
         private view returns (uint256 bound)
     {
+        uint256 at = legIn;
+        uint256 amt = legIn;
+        if (acc[5] != 0) {
+            at = acc[3];
+            if (amt > at) amt = at;
+        }
         bound = (leg.expectedOut != 0 && leg.amountIn != 0)
-            ? BPC.mulDiv(leg.expectedOut, legIn, leg.amountIn) : 0;
-        (uint256 q, uint256 imp) = _frameQuote(leg, hop.tokenIn, hop.tokenOut, legIn);
-        uint256 legSum;
-        for (uint256 l; l < hop.legs.length; l++) legSum += hop.legs[l].amountIn;
+            ? BPC.mulDiv(leg.expectedOut, amt, leg.amountIn) : 0;
+        (uint256 q, uint256 imp) = _frameQuote(leg, hop.tokenIn, hop.tokenOut, at);
+        if (acc[5] != 0) q = BPC.mulDiv(q, acc[4], acc[5]);
+        uint256 legSum = _legSum(hop);
         acc[0] += BPC.wImp(imp, leg.amountIn, hop.legs.length, legSum == 0 ? 1 : legSum);
         acc[1] += q != 0 ? q : bound;
         if (legIn != 0 && leg.expectedOut == 0 && q == 0) acc[2] = 1;
         uint256 covered = BPC.mulDiv(
             q, BPC.MIN_QUOTE_COVERAGE_BPS, BPC.BPS);
         if (bound < covered) bound = covered;
-        if (bound != 0) {
-            if (legOut < BPC.mulDivUp(bound, BPC.LEG_FLOOR_BPS, BPC.BPS)) return type(uint256).max;
-        }
     }
 
     /// @dev The protocol floor's share of the route, as `Router._execute` composes it: over every
     ///      hop, `BPC.legShaveBps` of the bytes' leg amounts and the declared legs, with the
-    ///      route's impact `impactAcc`, into `BPC.routeFloorBps`.
+    ///      route's impact `impactAcc`, into `BPC.routeFloorBps`. `type(uint256).max`, a share
+    ///      no route has, where a hop's amounts sum past 2**128: `BPC.legShaveBps` squares the
+    ///      sum checked and the Router's own swap reverts there (`Router._execute`, `a * a`).
     function _routeFloorBps(Hop[] memory hops, uint256 impactAcc) private pure returns (uint256) {
         uint256 legShv;
         uint256 declaredLegs;
@@ -1131,8 +1368,10 @@ contract BlazePhoenixQuoter {
             uint256 sA;
             uint256 sA2;
             for (uint256 l; l < legs.length; l++) {
-                sA += legs[l].amountIn;
-                sA2 += legs[l].amountIn * legs[l].amountIn;
+                uint256 a = legs[l].amountIn;
+                unchecked { sA += a; }
+                if ((a | sA) >> 128 != 0) return type(uint256).max;
+                sA2 += a * a;
             }
             legShv += BPC.legShaveBps(sA, sA2);
             declaredLegs += legs.length;
@@ -1174,18 +1413,11 @@ contract BlazePhoenixQuoter {
     function _priceLeg(Leg memory leg, address tIn, address tOut, uint256 legIn)
         private returns (uint256 legOut)
     {
-        uint256 base = leg.amountIn == 0 ? 1 : leg.amountIn;
+        // Whether the venue spoke (`_ownDeltas`). The kinds priced by a view have always spoken:
+        // their 0 is their answer.
+        bool spoke = true;
         if (BPC.kindHas(leg.kind, BPC.A_CONC_POOL)) {
-            legOut = _simConc(leg.pool, leg.zeroForOne, legIn);
-            // FALLBACK DIRECTION (Q1): the pool refused the dry-run, so
-            // the only known point is the plan's (amountIn, expectedOut).
-            // AMM output is concave: the linear rescale is the chord
-            // BELOW that point (understates — safe) and the tangent
-            // ABOVE it (overstates). Cap the ratio at 1: a refused leg
-            // may keep the plan's own claim, never exceed it.
-            if (legOut == 0)
-                legOut = BPC.mulDiv(
-                    leg.expectedOut, legIn > base ? base : legIn, base);
+            (legOut, spoke) = _simConc(leg.pool, leg.zeroForOne, legIn);
         } else if (leg.kind == BPC.KIND_V2) {
             // DEDUP BP-14/P4: price via the ONE Core dispatcher — the
             // same deployed library bytecode the Solver links — not a
@@ -1210,14 +1442,8 @@ contract BlazePhoenixQuoter {
             qc.tokenOther = tOut;
             (legOut, , , ) = BPC.universalQuoteRank(qc, legIn, type(uint256).max, false);
         } else if (BPC.kindHas(leg.kind, BPC.A_CONC_SING)) {
-            legOut = _simV4(leg, tIn, legIn);
-            // Same clamp as the A_CONC_POOL fallback above: the
-            // singleton could not price the leg (no manager, hook
-            // fail-closed, oversize amount), so never extrapolate the
-            // plan's point upward along the tangent.
-            if (legOut == 0)
-                legOut = BPC.mulDiv(
-                    leg.expectedOut, legIn > base ? base : legIn, base);
+            uint256[4] memory w;
+            (legOut, spoke) = _simV4(leg, tIn, legIn, w);
         } else if (leg.kind == BPC.KIND_EXTERNAL) {
             // A Gate wrapper is priced by its own adapter through the ONE producer the Solver
             // plans with (BPC.gateQuote: the Router's identity, BPC.gateWrapperLive, then the
@@ -1266,6 +1492,19 @@ contract BlazePhoenixQuoter {
             sc.tokenIn    = tIn;
             sc.tokenOther = tOut;
             (legOut, , , ) = BPC.universalQuoteRank(sc, legIn, type(uint256).max, false);
+        }
+        // THE PLAN'S POINT, FOR A VENUE THAT COULD NOT BE ASKED AND FOR NO OTHER (Q1). A dry-run
+        // the venue refused, or that could not be put to it (no manager, a hook failed closed,
+        // an oversize amount), leaves one known point: the plan's (amountIn, expectedOut). AMM
+        // output is concave: the linear rescale is the chord BELOW that point (understates:
+        // safe) and the tangent ABOVE it (overstates), so the ratio is capped at 1: the leg may
+        // keep the plan's own claim, never exceed it. A venue that SPOKE keeps its answer, 0
+        // included: a pool that ran the swap and pays nothing has answered 0, and the plan's
+        // point is not a second opinion on it (an emptied book priced at the route's own
+        // claim, for an order the Router refuses; test/QuoterDryRunZeroIsAnAnswer.t.sol).
+        if (!spoke) {
+            uint256 base = leg.amountIn == 0 ? 1 : leg.amountIn;
+            legOut = BPC.mulDiv(leg.expectedOut, legIn > base ? base : legIn, base);
         }
     }
 

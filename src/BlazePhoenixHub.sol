@@ -81,8 +81,12 @@ import {
 /// @dev The Router is the SINGLE PRODUCER of "which WETH is canonical on this chain".
 ///      The Hub asks it instead of keeping a second copy — a constant duplicated
 ///      here could diverge from the one the Router uses to validate the unwrap,
-///      and the divergence would be exploited from the wrap side.
-interface IRouterWeth { function weth() external view returns (address); }
+///      and the divergence would be exploited from the wrap side. The same holds for
+///      "may a swap settle now?": the Router's own `paused` flag, asked, never copied.
+interface IRouterWeth {
+    function weth() external view returns (address);
+    function paused() external view returns (bool);
+}
 
 contract BlazePhoenixHub {
 
@@ -173,7 +177,7 @@ contract BlazePhoenixHub {
     ///                                             the singleton. Never had a bit, never will.
     ///           bit 9 (EXTERNAL)                — the Gate's wrappers, only through a
     ///                                             MODE_CREATE2_V3 row (KINDS_V3_SALT). Outside
-    ///                                             KINDS_EXECUTABLE: no Core reader yet.
+    ///                                             KINDS_EXECUTABLE: recordSwap skips it (own clock: Gate.vitalOf).
     ///
     ///         THE NUMBERS ARE NEVER REUSED. `decodeKind` reads the kind from the Monoslot bits:
     ///         giving 2 to a new venue would reinterpret already-written pools as that venue. A
@@ -1729,6 +1733,13 @@ contract BlazePhoenixHub {
         address rt = _store().router;
         return rt == address(0) ? address(0) : IRouterWeth(rt).weth();
     }
+    /// @notice Whether the seated Router takes swaps now (`whenLive`, RouterE(2) while paused),
+    ///         asked of the Router like `weth()`, so it follows `setRoles`. No Router seated is
+    ///         not live: an absent answer is not a value. The Quoter's `_hookRefusedIn` reads it.
+    function routerLive() external view returns (bool) {
+        address rt = _store().router;
+        return rt != address(0) && !IRouterWeth(rt).paused();
+    }
     function v4EntryCount() external view returns (uint256) { return _store().v4Entries.length; }
     /// @notice Learned V4 pattern code of a token: packed
     ///         (bucket << 48 | fee << 24 | uint24(tickSpacing)), 0 = none: bits 0-23
@@ -1740,7 +1751,9 @@ contract BlazePhoenixHub {
     /// One call site for the `reservesHeld` library delegatecall: two inline sites each carried
     /// their own ABI encoding and pushed this contract past EIP-170 (measured 24,647 B at f9d3c77).
     function _held(address pool, uint8 kind, address t0, address t1) private view returns (bool) {
-        return BPC.reservesHeld(pool, kind, t0, t1);
+        // A CONSTANT IS NOT ASKED ACROSS A FRAME. Off the reserves kinds `reservesHeld` answers
+        // true without a read: the delegatecall carried one bit this contract already holds.
+        return !BPC.kindHas(kind, BPC.A_RESERVES) || BPC.reservesHeld(pool, kind, t0, t1);
     }
 
     /// @notice A pool's registry key: the Core's one producer, `BPC.pairKey` (pool, pair sorted).
@@ -1772,9 +1785,6 @@ contract BlazePhoenixHub {
         address tA, address tB, uint256 amtIn, uint256 amtOut, uint256 depthWad
     ) external onlyRouter whenLive {
         if (pool == address(0) || amtIn == 0) return;
-        // The Router's depth word carries the clock anchor in its top bit (Core.tickDepth18).
-        bool anchored = depthWad >= BPC.TICK_ANCHORED;
-        depthWad &= BPC.TICK_ANCHORED - 1;
         // SIBLING CHANNEL. `addFactory` closes the kinds it does not accept; this is the Hub's
         // SECOND registration door and it had no closure at all — this codebase's defect
         // signature ("a fix applied to ONE of two symmetric channels") inside the excision itself.
@@ -1795,6 +1805,19 @@ contract BlazePhoenixHub {
         // fail over a registry decision — the same discipline as the V4 !okTs case further down.
         if (((KINDS_EXECUTABLE >> kind) & 1) == 0) return;
         (address t0, address t1) = BPC.sortTokens(tA, tB);
+        // THE ASK (one read per post-swap epoch). On a reserves kind the Router hands no depth:
+        // it hands the one word `tickDepth18` never produces (anchored over a zero depth) and
+        // (tA, tB) = the hop's (tokenIn, tokenOut). The Hub then runs the one depth producer
+        // itself, on the sorted pair, each amount with its own token's decimals. `asked` ends
+        // true only for a measured, non-zero mass: on a reserves kind that producer returns
+        // zero unless the pair holds its reserves (`heldBy`), so it IS `_held`, read once: by
+        // the refresh and by the first insert alike.
+        bool asked = depthWad == BPC.TICK_ANCHORED && BPC.kindHas(kind, BPC.A_RESERVES);
+        if (asked) depthWad = BPC.tickDepth18(pool, kind, t0, t1, address(0), bytes32(0), amtIn, amtOut, tA == t0);
+        // The depth word carries the clock anchor in its top bit (Core.tickDepth18).
+        bool anchored = depthWad >= BPC.TICK_ANCHORED;
+        depthWad &= BPC.TICK_ANCHORED - 1;
+        asked = asked && depthWad != 0;
         bytes32 key = keyOf(pool, t0, t1);
         HubStore storage $ = _store();
         uint256 s = $.slot[key];
@@ -1807,7 +1830,7 @@ contract BlazePhoenixHub {
             // the row only has to stop ageing in: unticked, its psi decays and `_canInsert` takes
             // the seat back. Evicting it here was measured at +431 B of runtime, past this
             // contract's gate. The swap itself already executed and is unaffected.
-            if (!_held(pool, BPC.decodeKind(s), t0, t1)) return;
+            if (!asked && !_held(pool, BPC.decodeKind(s), t0, t1)) return;
             // existing pool — tickSlot is the one writer of the clock: only an anchored tick
             // that closes a real interval moves the count, tau and lastUpdateTs (fix-1102)
             $.slot[key] = BPC.tickSlot(s, anchored, depthWad, uint32(block.timestamp));
@@ -1967,7 +1990,10 @@ contract BlazePhoenixHub {
             // WHAT IT HOLDS, NOT WHAT IT SAYS (duxun D1). Read after the swap the pool has just
             // executed: a reserve-shaped pool whose reserves exceed its holdings reports mass
             // nobody deposited, and it does not take a seat on the pair. The swap is unaffected.
-            if (!_held(pool, kind, t0, t1)) return;
+            // An ask that measured a non-zero mass has read this already (`heldBy`), in this
+            // state: every call since is a view. The first insert reads the pair once, like
+            // the refresh above.
+            if (!asked && !_held(pool, kind, t0, t1)) return;
             // ADMISSION REQUIRES PROOF OF ORIGIN (rizki-3107, Rizki Armando). Every check above
             // asks the pool about itself - its tokens, its shape, its reserves against its
             // balances - and a contract the attacker wrote answers all of them truthfully while

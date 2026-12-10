@@ -234,7 +234,7 @@ show_unproved = true
 # de os saltar. O CI ficava VERMELHO por configuracao, nao por defeito.
 # Este endpoint e publico e nao precisa de segredo, portanto a variavel nao
 # comprava nada e custava a coerencia das guardas.
-base = { endpoint = "https://mainnet.base.org", retries = 10, retry_backoff = 2000 }
+base = { endpoint = "https://lb.drpc.live/base/${DRPC_KEY}", retries = 10, retry_backoff = 2000 }
 mainnet = "https://lb.drpc.live/ethereum/${DRPC_KEY}"
 optimism = "https://lb.drpc.live/optimism/${DRPC_KEY}"
 # ARBITRUM — ARQUIVO NAO FIAVEL NO POOL DA dRPC. Os testes de fork FIXADOS

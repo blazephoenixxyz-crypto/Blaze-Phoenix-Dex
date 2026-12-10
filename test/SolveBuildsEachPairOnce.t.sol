@@ -38,7 +38,7 @@ import {Test} from "forge-std/Test.sol";
 import {VmSafe} from "forge-std/Vm.sol";
 import {BlazePhoenixHub} from "../src/BlazePhoenixHub.sol";
 import {BlazePhoenixSolver} from "../src/BlazePhoenixSolver.sol";
-import {BlazePhoenixCore as BPC, RoutePlan, Hop} from "../src/BlazePhoenixCore.sol";
+import {BlazePhoenixCore as BPC, RoutePlan, Hop, Leg} from "../src/BlazePhoenixCore.sol";
 import {MockERC20} from "./mocks/MockERC20.sol";
 import {MockV2Pair} from "./mocks/MockV2Pair.sol";
 import {MockV3TickPool} from "./mocks/MockV3TickPool.sol";
@@ -175,7 +175,16 @@ contract TheRebuildStartsFromTheListAsBuiltTest is SolveWorld {
         assertEq(reads, 2, "two builds, one per frame");
     }
 
+    /// History (2026-12-10): red from 09ef02e to 181a877 ("a read of the list lost a row: 3 != 2").
+    /// The thin pair is an attested pair priced above the base, a measured row, and it stays
+    /// whatever the base is (`BlazePhoenixMath._measuredAbove`), so it took a third leg. The
+    /// list this test reads needs a thin pair the band drops, so it is now a pair the contract
+    /// only models: it states a stable curve by Camelot's name (one reader,
+    /// `BPC.statesStableCurve`), with the same reserves, psi and quote. The measured row is the
+    /// twin below.
+    /// Mutant MV-6a (the pair's curve is not read): the thin pair stays and takes a leg.
     function test_TheRebuildStartsFromTheListAsBuilt() public {
+        vm.mockCall(thin, abi.encodeWithSelector(0x9e548b7f), abi.encode(uint256(1)));
         RoutePlan memory alone = solver.findBestRoutePlan(address(tA), address(tB), ORDER);
         assertEq(alone.best.hops.length, 1, "fixture: the route is direct");
         Hop memory a = alone.best.hops[0];
@@ -216,5 +225,45 @@ contract TheRebuildStartsFromTheListAsBuiltTest is SolveWorld {
         assertEq(b.amountIn, a.amountIn, "the two hops spend different inputs");
         assertEq(b.expectedOut, a.expectedOut, "the two hops promise different outputs");
         assertEq(plan.best.totalOut, alone.best.totalOut, "the two routes promise different outputs");
+    }
+
+    function _xyk(uint256 x, uint256 rIn, uint256 rOut) private pure returns (uint256) {
+        return (997 * x * rOut) / (1000 * rIn + 997 * x);
+    }
+
+    /// The measured twin, without the book: the same three pairs, and the thin one states no
+    /// other curve. Its quote is the formula it pays on, so it stays above the base and the plan
+    /// sends the order where it is paid most: three legs, each promised what its pair's reserves
+    /// pay, and the plan pays more than the deep pair alone and more than the two legs at the
+    /// deep pair's price (505077378479607433 against 443702714730752113 and 462352445193929173,
+    /// measured at 181a877 and at 538f4f4).
+    /// Oracle: the constant-product rule at 30 bps written here, not the library's.
+    /// Mutant MV-1 (the union with the measured rows is gone): no leg on the thin pair.
+    function test_AMeasuredPairAboveTheBaseTakesALegAndThePlanPaysMoreThanTheTwoBelow() public {
+        RoutePlan memory plan = solver.findBestRoutePlan(address(tA), address(tB), ORDER);
+        assertEq(plan.best.hops.length, 1, "the route is not direct");
+        Leg[] memory legs = plan.best.hops[0].legs;
+
+        bool onThin;
+        uint256 paid;
+        uint256 spent;
+        for (uint256 i; i < legs.length; ++i) {
+            address pool = legs[i].pool;
+            uint256 pays = pool == thin ? _xyk(legs[i].amountIn, 0.2e18, 0.2e18)
+                : pool == deep ? _xyk(legs[i].amountIn, 1.25e18, 1e18)
+                : _xyk(legs[i].amountIn, 0.125e18, 0.1e18);
+            assertTrue(pool == thin || pool == deep || pool == last, "a leg on none of the three");
+            assertEq(legs[i].expectedOut, pays, "a leg is promised other than what its reserves pay");
+            onThin = onThin || pool == thin;
+            paid += pays;
+            spent += legs[i].amountIn;
+        }
+        assertTrue(onThin, "a measured pair above the base was dropped");
+        assertEq(legs.length, 3, "a pair at the deep one's price took no leg");
+        assertEq(spent, ORDER, "the legs do not spend the order");
+        assertEq(plan.best.totalOut, paid, "the plan promises other than what its legs pay");
+        assertEq(paid, 505077378479607433, "the plan pays other than the measured figure");
+        assertGt(paid, _xyk(ORDER, 1.25e18, 1e18), "the order is paid no more than the deep pair alone");
+        assertGt(paid, 462352445193929173, "the order is paid no more than the two legs below the thin pair");
     }
 }

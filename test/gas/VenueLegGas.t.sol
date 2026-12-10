@@ -346,9 +346,21 @@ contract VenueLegGasTest is Test {
         (bool ok, bytes memory ret) = address(router).call(data);
         used = vm.snapshotGasLastFrame(g, name);
         _bubble(ok, ret);
+        _u5(g, name, used);
         uint256 got = MockERC20(tOut).balanceOf(USER) - before;
         assertGt(got, 0, "the route pays");
         assertEq(got, abi.decode(ret, (uint256)), "the door returns what the recipient received");
+    }
+
+    /// U5, THE GAS DOOR: no leg of any family costs more than on the reference tree. One rule
+    /// in the one funnel every leg of this file is measured through, keyed by the snapshot's
+    /// own (group, name): no list of families. The reference ledger is that tree's snapshot
+    /// files, byte for byte (test/gas/u5-ref/, taken from 0d32d2f). A door with no reference
+    /// line fails closed (the read reverts): a new family brings its first measurement with it.
+    /// Red on 6142f06: V3, Algebra, V4 and V4-native legs at +330 to +361 over their line.
+    function _u5(string memory g, string memory name, uint256 used) internal view {
+        string memory ref = vm.readFile(string.concat("test/gas/u5-ref/", g, ".json"));
+        assertLe(used, vm.parseJsonUint(ref, string.concat(".", name)), string.concat("U5 ", g, " ", name));
     }
 
     /// One view into the probe, recorded from the STATICCALL's own frame.

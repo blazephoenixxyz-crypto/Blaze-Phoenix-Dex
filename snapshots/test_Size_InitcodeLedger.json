@@ -3,12 +3,12 @@
   "BlazePhoenixAdapterBalancerV3": "6574",
   "BlazePhoenixAdapterCurveCryptoNG": "3391",
   "BlazePhoenixAdapterCurveNG": "3893",
-  "BlazePhoenixCore": "19333",
+  "BlazePhoenixCore": "23028",
   "BlazePhoenixGate": "15951",
   "BlazePhoenixGateWrapper": "4929",
-  "BlazePhoenixHub": "22046",
-  "BlazePhoenixMath": "9798",
-  "BlazePhoenixQuoter": "20324",
-  "BlazePhoenixRouter": "23396",
-  "BlazePhoenixSolver": "31572"
+  "BlazePhoenixHub": "22222",
+  "BlazePhoenixMath": "11172",
+  "BlazePhoenixQuoter": "23249",
+  "BlazePhoenixRouter": "24248",
+  "BlazePhoenixSolver": "35046"
 }

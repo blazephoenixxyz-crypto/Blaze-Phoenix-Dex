@@ -2,6 +2,7 @@
 pragma solidity 0.8.36;
 
 import {AdapterHarness} from "./AdapterHarness.sol";
+import {InfinityAdapterBase} from "../../src/adapters/InfinityAdapterBase.sol";
 import {MockERC20} from "../mocks/MockERC20.sol";
 import {BlazePhoenixGateWrapper} from "../../src/BlazePhoenixGate.sol";
 import {
@@ -326,12 +327,12 @@ contract AdapterInfinityCLTest is AdapterHarness {
         bytes32 fid = _pool(address(hook2), 69, FEE);
         address wf = gate.create(address(t0), address(t1), KEY + 1, abi.encode(fid));
         assertEq(BlazePhoenixGateWrapper(wf).quoteCall(true, 1e18), 0, "the forged out is not a quote");
-        bytes memory forged = abi.encodeWithSelector(BlazePhoenixAdapterInfinityCL.QuoteOut.selector, uint256(1e30));
+        bytes memory forged = abi.encodeWithSelector(InfinityAdapterBase.QuoteOut.selector, uint256(1e30));
         bytes memory wrapped = abi.encodeWithSelector(
             bytes4(0x90bfb865), address(hook2), ForgingHook.beforeSwap.selector, forged, abi.encodePacked(bytes4(0xa9e35b2f))
         );
         vm.prank(wf);
-        vm.expectRevert(abi.encodeWithSelector(BlazePhoenixAdapterInfinityCL.QuoteSwapFailed.selector, wrapped));
+        vm.expectRevert(abi.encodeWithSelector(InfinityAdapterBase.QuoteSwapFailed.selector, wrapped));
         adapter.quoteCall(address(vault), fid, bytes32(0), true, 1e18);
     }
 

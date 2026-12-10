@@ -7,6 +7,10 @@
 // mathematics, not to the doors; the doors are the unit this reference stands in for, so it
 // carries the new step and the comparison still fixes everything but the doors. The step itself
 // is held by test/OutV3IsNotAboveThePoolsSwap.t.sol and mutants [1081] [1082].
+// A SECOND CHANGE PORTED, marked `CARRY b496d8c`: the probe door measures a walked singleton
+// book's bound where the live Core measures it. Again a change to the mathematics and not to
+// the doors; without it one fixed row parted on the bound alone
+// (test/SameAnswerRowsC35.t.sol, `test_C35_Doors_Row19`, measured 2026-12-08).
 // =============================================================================
 //  BlazePhoenix Protocol — BlazePhoenixCore
 //  Version    : 2.0.0
@@ -2008,6 +2012,21 @@ library CoreRefCb1d7d9 {
             uint256 o18 = to18(rank, _decOther(c));
             uint256 m = a18 < o18 ? a18 : o18;
             err = n == 0 || m >= depthWad ? WAD : err + 3 * WAD / n + mulDivUp(m, WAD, depthWad);
+        }
+        // CARRY b496d8c (V4-BAND, 2026-11-24): THE WALKED ARM'S BOUND IS MEASURED. The live
+        // probe raises a singleton book's bound to the walked shortfall under the book's spot
+        // at rest, rounded up, whenever it exceeds the modelled figure (src/BlazePhoenixCore.sol
+        // `universalProbe`; test/V4BandProbeBound.t.sol). Copied from that block; this door has
+        // one bound, so the live `errOrder` line has no seat here. It supersedes the docstring's
+        // `NOT BOUNDED here ... a V4 walk that crosses into thinner ticks`.
+        if (kindHasAny(c.kind, A_CONC_SING)) {
+            (address b0, address b1) = sortTokens(c.tokenIn, c.tokenOther);
+            (uint160 sp, , , , ) = v4SqrtAndLiq(c.v4Manager, computeV4PoolId(b0, b1, c.fee, c.tickSpacing, c.hooks));
+            uint256 spot = _v4Ceil(0, amountIn, uint24(fee), sp, c.zeroForOne);
+            if (spot < type(uint128).max && spot > rank) {
+                spot = mulDivUp(spot - rank, WAD, spot);
+                if (spot > err) err = spot;
+            }
         }
         if (err > WAD) err = WAD;
     }

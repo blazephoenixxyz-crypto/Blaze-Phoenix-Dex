@@ -96,6 +96,8 @@ contract MockHubQ {
     /// The Router's WETH, asked by the Quoter for a native V4 leg (#52 seal: nativeMapVerified).
     address public weth;
     function setWeth(address w) external { weth = w; }
+    /// The Router is live: the Quoter asks it before any door says executable.
+    function routerLive() external pure returns (bool) { return true; }
     function bridgeCount() external pure returns (uint8) { return 0; }
     function bridge(uint8) external pure returns (address) { return address(0); }
     /// The one bridge is the routes' OUTPUT token (set in `setUp`): a direct route into a
@@ -139,8 +141,28 @@ contract MockV4ManagerQ {
     function setQuoteOut(int256 q) external { quoteOut = q; }
     function setBadOutDelta(int256 d) external { badOutDelta = d; }
 
+    /// @dev The tick of the one pool this manager holds. From it the reach of a leg at spacing 1
+    ///      ends inside the tick range in both directions, on a row of `ReachOracleQ`.
+    int24 public constant POOL_TICK = -131_072;
+
+    // What the Quoter reads of the pool before it swaps: slot0 of the expected key's pool, at
+    // the singleton's own address (keccak(poolId, 6)). Every other word answers 0, as an
+    // empty book's bitmap and a pool that was never initialized do.
+    mapping(bytes32 => bytes32) internal words;
+    bytes32 internal slot0At;
+
+    function extsload(bytes32 slot) external view returns (bytes32) { return words[slot]; }
+
+    function declaredTick() public view returns (int24) { return int24(uint24(uint256(words[slot0At]) >> 160)); }
+
     function setExpectedKey(address c0, address c1, uint24 fee_, int24 ts, address hooks_) external {
         expC0 = c0; expC1 = c1; expFee = fee_; expTickSpacing = ts; expHooks = hooks_;
+        delete words[slot0At];
+        slot0At = keccak256(abi.encode(keccak256(abi.encode(c0, c1, fee_, ts, hooks_)), uint256(6)));
+        // slot0: [0,160) sqrtPriceX96 | [160,184) tick | [184,208) protocolFee | [208,232) lpFee
+        words[slot0At] = bytes32(
+            uint256(ReachOracleQ.sqrtAt(POOL_TICK)) | (uint256(uint24(POOL_TICK)) << 160) | (uint256(fee_) << 208)
+        );
     }
 
     uint256 public unlockCalls;   // persists only when unlock returns (the revert modes roll it back)
@@ -172,9 +194,11 @@ contract MockV4ManagerQ {
         require(key.tickSpacing == expTickSpacing, "V4M: ts");
         require(key.hooks       == expHooks,       "V4M: hooks");
         require(p.amountSpecified <= 0,            "V4M: not exact-in");
+        // The limit is the far end of the leg's reach from the tick this manager declares, by
+        // the file's own oracle: an equality, so a dry run that asks for any other price (the
+        // extreme one included) is not answered.
         require(
-            p.sqrtPriceLimitX96 ==
-                (p.zeroForOne ? BPC.MIN_SQRT_PRICE_PLUS_ONE : BPC.MAX_SQRT_PRICE_MINUS_ONE),
+            p.sqrtPriceLimitX96 == ReachOracleQ.far(declaredTick(), key.tickSpacing, p.zeroForOne),
             "V4M: limit"
         );
         int256 outD = mode == MODE_BAD_DELTA ? badOutDelta : quoteOut;
@@ -184,6 +208,26 @@ contract MockV4ManagerQ {
         // Pack exactly as the Quoter unpacks: d0 in the high 128, d1 low.
         uint256 packed = (uint256(uint128(int128(d0))) << 128) | uint256(uint128(int128(d1)));
         return int256(packed);
+    }
+}
+
+/// @dev The far end of an exact V4 leg's reach (I-V4-REACH) by this file's own arithmetic, never
+///      the Core's: 256 bitmap words of 256 spacings from the tick the pool is at, as a sqrt
+///      price. sqrtAt(t) = ceil(2^96 * 1.0001^(t/2)): for t <= 0 the least p with
+///      p^2 * 10001^|t| >= 2^192 * 10000^|t|, worked in exact integers off-chain. A tick with
+///      no row has no answer, so a scene that moves the pool has to bring its own row.
+library ReachOracleQ {
+    int24 internal constant REACH_SPACINGS = 256 * 256;
+
+    function sqrtAt(int24 t) internal pure returns (uint160) {
+        if (t == -65_536)  return 2991262837734375505310244437;
+        if (t == -131_072) return 112935262922445818024280874;
+        if (t == -196_608) return 4263875929078270793781874;
+        revert("ReachOracleQ: no row for this tick");
+    }
+
+    function far(int24 tick, int24 spacing, bool zeroForOne) internal pure returns (uint160) {
+        return sqrtAt(zeroForOne ? tick - spacing * REACH_SPACINGS : tick + spacing * REACH_SPACINGS);
     }
 }
 
@@ -242,6 +286,9 @@ contract QuoterExactRefusalBranchesTest is Test {
     uint128 constant LIQ       = 1e24;
     uint24  constant POOL_FEE  = 3000;
     int24   constant TICK_SP   = 60;
+    // The V4 scenes' spacing: the reach of an exact leg is 65,536 ticks, inside the tick range
+    // from the manager's tick in both directions. At TICK_SP it is the extreme price.
+    int24   constant V4_SP     = 1;
 
     uint256 constant AMT       = 1e18;
     /// The plan-time approximation planted in every leg. A refusal at scale 1
@@ -338,6 +385,7 @@ contract QuoterExactRefusalBranchesTest is Test {
 
     function _v4Leg(uint256 amt) internal view returns (Leg memory l) {
         l = _leg(BPC.KIND_V4, address(0), amt, DECOY_OUT); // singleton: pool is not a pair
+        l.tickSpacing = V4_SP;
         l.auxId = bytes32(uint256(uint160(address(tokB))));
         _repool(l);
     }
@@ -474,13 +522,70 @@ contract QuoterExactRefusalBranchesTest is Test {
         uint256 exactOut = _exact(_wrap(_leg(BPC.KIND_V3, address(pool), 0, DECOY_OUT), 0), 0);
         assertEq(exactOut, 0, "a zero-input conc leg quotes zero, not the pool's echo");
 
-        // amtIn > int256.max
-        exactOut = _exact(
-            _wrap(_leg(BPC.KIND_V3, address(pool), OVER_INT256, DECOY_OUT), OVER_INT256),
-            OVER_INT256
-        );
-        assertEq(exactOut, DECOY_OUT,
+        // amtIn > int256.max. The route keeps the plan approximation (no swap-sim of a wrapped
+        // negative). Its scalar is 0 since R1 (2026-12-09; it was the decoy less the fee at
+        // 916bef6): the Router squares each leg amount checked (`_execute`, `a * a`, the floor's
+        // `BPC.legShaveBps`), so it reverts this route, and a route it stops has no figure.
+        solverMock.setBest(_wrap(_leg(BPC.KIND_V3, address(pool), OVER_INT256, DECOY_OUT), OVER_INT256));
+        (Route memory back, uint256 net) =
+            quoter.previewPlanExact(address(tokA), address(tokB), OVER_INT256);
+        assertEq(back.totalOut, DECOY_OUT,
             "an over-range conc leg must fall back to the plan approximation, not swap-sim a wrapped negative");
+        assertEq(net, 0, "a leg amount the Router's floor cannot square has no execution-grade figure");
+    }
+
+    /// THE SEAM OF THE SQUARE (R1, 2026-12-09). The asked walk composes the Router's protocol
+    /// floor from `BPC.legShaveBps`, which squares a hop's leg sum checked. The door answers
+    /// 0 from the first amount the square cannot hold and never panics: 2**128 - 1 is priced
+    /// as any amount is, 2**128 is refused. FAILS IF DELETED: yes - without the refusal in
+    /// `_routeFloorBps` the door reverts with Panic(0x11) at 2**128 (it did, c4-wip 07a3cad).
+    function test_Exact_TheDoorRefusesAtTheFirstAmountTheFloorCannotSquare() public {
+        EchoConcPool pool = new EchoConcPool();
+        pool.setTokens(address(tokA), address(tokB));
+        pool.setMode(pool.MODE_CLEAN_RETURN()); // no quote: the plan approximation prices the leg
+        uint256 top = type(uint128).max;
+        solverMock.setBest(_wrap(_leg(BPC.KIND_V3, address(pool), top, DECOY_OUT), top));
+        (, uint256 net) = quoter.previewPlanExact(address(tokA), address(tokB), top);
+        assertEq(net, DECOY_OUT - BPC.mulDivUp(DECOY_OUT, BPC.PROTOCOL_FEE_BPS, BPC.BPS),
+            "2**128 - 1 squares: priced as at 916bef6");
+        solverMock.setBest(_wrap(_leg(BPC.KIND_V3, address(pool), top + 1, DECOY_OUT), top + 1));
+        (, net) = quoter.previewPlanExact(address(tokA), address(tokB), top + 1);
+        assertEq(net, 0, "2**128 does not: refused, not a panic");
+    }
+
+    /// THE SEAM OF THE SQUARE, ON THE SUM (R1 M6, 2026-12-09). `BPC.legShaveBps` squares the
+    /// hop's leg SUM, so the refusal reads the sum and not only each amount: two legs under
+    /// 2**128 each whose sum is 2**128 - 1 are priced, the same two at a sum of 2**128 are
+    /// refused. The exact door rewrites the legs with the funded amounts, so the sum is reached
+    /// by the order (2**128 over two equal weights), never by the weights alone.
+    /// FAILS IF DELETED: yes - with `(a | sA)` read as `a` (mutant R1 M6) the door reverts
+    /// with Panic(0x11) in `BPC.legShaveBps` at the sum 2**128.
+    function test_Exact_TheDoorRefusesAtTheFirstLegSumTheFloorCannotSquare() public {
+        uint256 top = type(uint128).max;
+        Leg[] memory ls = new Leg[](2);
+        for (uint256 i; i < 2; i++) {
+            EchoConcPool pool = new EchoConcPool();
+            pool.setTokens(address(tokA), address(tokB));
+            pool.setMode(pool.MODE_CLEAN_RETURN()); // no quote: the plan approximation prices the leg
+            ls[i] = _leg(BPC.KIND_V3, address(pool), uint256(1) << 127, DECOY_OUT);
+        }
+        ls[0].amountIn -= 1;
+        Route memory r = _wrap(ls[0], top);
+        r.hops[0].legs = ls;
+        solverMock.setBest(r);
+        (Route memory back, uint256 net) = quoter.previewPlanExact(address(tokA), address(tokB), top);
+        assertEq(back.hops[0].legs[0].amountIn + back.hops[0].legs[1].amountIn, top,
+            "the control's funded legs do not sum to 2**128 - 1");
+        assertEq(net, 2 * DECOY_OUT - BPC.mulDivUp(2 * DECOY_OUT, BPC.PROTOCOL_FEE_BPS, BPC.BPS),
+            "a leg sum of 2**128 - 1 squares: priced");
+
+        ls[0].amountIn += 1;
+        r.hops[0].amountIn = top + 1;
+        solverMock.setBest(r);
+        (back, net) = quoter.previewPlanExact(address(tokA), address(tokB), top + 1);
+        assertEq(back.hops[0].legs[0].amountIn, uint256(1) << 127, "the first leg is not funded with 2**127");
+        assertEq(back.hops[0].legs[1].amountIn, uint256(1) << 127, "the second leg is not funded with 2**127");
+        assertEq(net, 0, "a leg sum of 2**128 does not: refused, not a panic");
     }
 
     /// BRANCH Quoter:379 (try-success arm of the pool swap). Taken by: a pool
@@ -518,8 +623,11 @@ contract QuoterExactRefusalBranchesTest is Test {
 
     /// BRANCH Quoter:384. Taken by: a delta payload of the Quoter's own whose
     /// receive-side delta is NON-NEGATIVE — a "swap" that claims the Quoter
-    /// receives nothing or owes on both sides. Observable: refusal ->
-    /// fallback decoy.
+    /// receives nothing or owes on both sides. Observable: 0. The pool was asked
+    /// and spoke in the Quoter's own payload, so its answer is that it pays
+    /// nothing; the plan's point is only for a venue that could not be asked
+    /// (I-SPOKE, 8f57d00). This test asked for the decoy until then and was
+    /// red on 8f57d00.
     /// FAILS IF DELETED: yes — `out = uint256(-recv)` on recv == +5 is
     /// 2**256 - 5 and exactOut explodes to an astronomical over-quote.
     function test_Exact_Conc_NonNegativeDeltaRefused() public {
@@ -528,7 +636,7 @@ contract QuoterExactRefusalBranchesTest is Test {
         pool.setMode(pool.MODE_NON_NEGATIVE());
 
         uint256 exactOut = _exact(_wrap(_leg(BPC.KIND_V3, address(pool), AMT, DECOY_OUT), AMT), AMT);
-        assertEq(exactOut, DECOY_OUT, "a non-negative receive delta is not a quote");
+        assertEq(exactOut, 0, "a pool that answered a non-negative receive delta pays nothing: the answer is 0");
     }
 
     /// BRANCH Quoter:494 (the A_CONC_POOL arm) and the REAL revert-extraction
@@ -588,7 +696,7 @@ contract QuoterExactRefusalBranchesTest is Test {
     /// key at any amount, so 0 becomes Q_OUT and DECOY_OUT becomes Q_OUT.
     function test_Exact_V4_ZeroAndOverRangeInputRefused() public {
         (address c0, address c1) = BPC.sortTokens(address(tokA), address(tokB));
-        mgrMock.setExpectedKey(c0, c1, POOL_FEE, TICK_SP, address(0));
+        mgrMock.setExpectedKey(c0, c1, POOL_FEE, V4_SP, address(0));
 
         uint256 exactOut = _v4Exact(_v4Leg(0), 0);
         assertEq(exactOut, 0, "a zero-input V4 leg quotes zero, not the manager's echo");
@@ -621,7 +729,7 @@ contract QuoterExactRefusalBranchesTest is Test {
         assertFalse(BPC.hookAltersDeltas(HOOK_CLEAN), "pinned: clean low bits alter nothing");
 
         (address c0, address c1) = BPC.sortTokens(address(tokA), address(tokB));
-        mgrMock.setExpectedKey(c0, c1, POOL_FEE, TICK_SP, HOOK_DELTA);
+        mgrMock.setExpectedKey(c0, c1, POOL_FEE, V4_SP, HOOK_DELTA);
 
         Leg memory l = _v4Leg(AMT);
         l.hooks = HOOK_DELTA;
@@ -673,7 +781,7 @@ contract QuoterExactRefusalBranchesTest is Test {
         assertEq(net, 0, "previewRouteExact quoted a paused swap hook the Router refuses with RouterE(9)");
 
         (address c0, address c1) = BPC.sortTokens(address(tokA), address(tokB));
-        mgrMock.setExpectedKey(c0, c1, POOL_FEE, TICK_SP, HOOK_DELTA);
+        mgrMock.setExpectedKey(c0, c1, POOL_FEE, V4_SP, HOOK_DELTA);
         l = _v4Leg(AMT);
         l.hooks = HOOK_DELTA;
         _repool(l);
@@ -684,7 +792,7 @@ contract QuoterExactRefusalBranchesTest is Test {
 
     function _swapHookLeg() internal returns (Leg memory l) {
         (address c0, address c1) = BPC.sortTokens(address(tokA), address(tokB));
-        mgrMock.setExpectedKey(c0, c1, POOL_FEE, TICK_SP, HOOK_SWAP);
+        mgrMock.setExpectedKey(c0, c1, POOL_FEE, V4_SP, HOOK_SWAP);
         l = _v4Leg(AMT);
         l.hooks = HOOK_SWAP;
         _repool(l);   // well-formed for THIS key, so only the hook arms can refuse
@@ -698,7 +806,7 @@ contract QuoterExactRefusalBranchesTest is Test {
     /// expectation and Q_OUT replaces the decoy.
     function test_Exact_V4_ZeroAuxTokenRefused() public {
         (address c0, address c1) = BPC.sortTokens(address(tokA), address(0));
-        mgrMock.setExpectedKey(c0, c1, POOL_FEE, TICK_SP, address(0));
+        mgrMock.setExpectedKey(c0, c1, POOL_FEE, V4_SP, address(0));
 
         Leg memory l = _v4Leg(AMT);
         l.auxId = bytes32(0);
@@ -722,12 +830,12 @@ contract QuoterExactRefusalBranchesTest is Test {
     /// with a wrong key the manager refuses and the decoy shows.
     function test_Exact_V4_DryRunRoundTrip_KeyPinned() public {
         (address c0, address c1) = BPC.sortTokens(address(tokA), address(tokB));
-        mgrMock.setExpectedKey(c0, c1, POOL_FEE, TICK_SP, HOOK_CLEAN);
+        mgrMock.setExpectedKey(c0, c1, POOL_FEE, V4_SP, HOOK_CLEAN);
 
         Leg memory l = _v4Leg(AMT);
         l.hooks = HOOK_CLEAN;
         l.zeroForOne = address(tokA) == c0;
-        l.pool = address(uint160(uint256(BPC.computeV4PoolId(c0, c1, POOL_FEE, TICK_SP, HOOK_CLEAN))));
+        l.pool = address(uint160(uint256(BPC.computeV4PoolId(c0, c1, POOL_FEE, V4_SP, HOOK_CLEAN))));
         uint256 exactOut = _v4Exact(l, AMT);
         assertEq(exactOut, Q_OUT, "the V4 dry run must return the manager's own number");
     }
@@ -740,12 +848,12 @@ contract QuoterExactRefusalBranchesTest is Test {
     /// mismatches, the manager refuses, and the decoy shows instead of Q_OUT.
     function test_Exact_V4Native_ZeroForOneSubstitutesCurrency0() public {
         hubMock.setWeth(address(tokA)); // the input side is the Router's WETH
-        mgrMock.setExpectedKey(address(0), address(tokB), POOL_FEE, TICK_SP, address(0));
+        mgrMock.setExpectedKey(address(0), address(tokB), POOL_FEE, V4_SP, address(0));
 
         Leg memory l = _v4Leg(AMT);
         l.kind = BPC.KIND_V4_NATIVE;
         l.zeroForOne = true; // input is currency0 == native
-        l.pool = address(uint160(uint256(BPC.computeV4PoolId(address(0), address(tokB), POOL_FEE, TICK_SP, address(0)))));
+        l.pool = address(uint160(uint256(BPC.computeV4PoolId(address(0), address(tokB), POOL_FEE, V4_SP, address(0)))));
         uint256 exactOut = _v4Exact(l, AMT);
         assertEq(exactOut, Q_OUT, "native zfo leg must key on (0, counterToken)");
     }
@@ -758,12 +866,12 @@ contract QuoterExactRefusalBranchesTest is Test {
     /// mismatches, and the decoy shows.
     function test_Exact_V4Native_NotZeroForOneSubstitutesCounterSide() public {
         hubMock.setWeth(address(tokB)); // the counter side is the Router's WETH
-        mgrMock.setExpectedKey(address(0), address(tokA), POOL_FEE, TICK_SP, address(0));
+        mgrMock.setExpectedKey(address(0), address(tokA), POOL_FEE, V4_SP, address(0));
 
         Leg memory l = _v4Leg(AMT);
         l.kind = BPC.KIND_V4_NATIVE;
         l.zeroForOne = false; // input is currency1 == hop.tokenIn; native is the out side
-        l.pool = address(uint160(uint256(BPC.computeV4PoolId(address(0), address(tokA), POOL_FEE, TICK_SP, address(0)))));
+        l.pool = address(uint160(uint256(BPC.computeV4PoolId(address(0), address(tokA), POOL_FEE, V4_SP, address(0)))));
         uint256 exactOut = _v4Exact(l, AMT);
         assertEq(exactOut, Q_OUT, "native !zfo leg must key on (0, hop.tokenIn)");
     }
@@ -798,11 +906,14 @@ contract QuoterExactRefusalBranchesTest is Test {
 
     /// BRANCH Quoter:452. Taken by: a well-formed payload whose receive-side
     /// delta is <= 0 — the pool "answers" that the swapper gets nothing back.
+    /// Observable: 0, not the plan's point: the manager spoke (I-SPOKE, 8f57d00).
+    /// Until d85c8a7 the stand-in answered no dry run, so the setup line was red
+    /// and this assertion, which still asked for the decoy, was never reached.
     /// FAILS IF DELETED: yes — `out = uint256(rv)` on rv == -7 is 2**256 - 7:
     /// the refusal becomes an astronomical over-quote.
     function test_Exact_V4_NonPositiveDeltaRefused() public {
         (address c0, address c1) = BPC.sortTokens(address(tokA), address(tokB));
-        mgrMock.setExpectedKey(c0, c1, POOL_FEE, TICK_SP, address(0));
+        mgrMock.setExpectedKey(c0, c1, POOL_FEE, V4_SP, address(0));
         mgrMock.setMode(mgrMock.MODE_BAD_DELTA());
         mgrMock.setBadOutDelta(-7);
 
@@ -814,7 +925,7 @@ contract QuoterExactRefusalBranchesTest is Test {
         assertEq(_v4Exact(l, AMT), Q_OUT, "setup: the same leg with a positive delta must be priced");
         mgrMock.setMode(mgrMock.MODE_BAD_DELTA());
         uint256 exactOut = _v4Exact(l, AMT);
-        assertEq(exactOut, DECOY_OUT, "a non-positive receive delta is not a quote");
+        assertEq(exactOut, 0, "a manager that answered a non-positive receive delta pays nothing: the answer is 0");
     }
 
     // =========================================================================
@@ -977,7 +1088,7 @@ contract QuoterExactRefusalBranchesTest is Test {
     /// manager, primed for that key, answers Q_OUT.
     function test_Shape_V4LegNamingAnotherCounterToken_IsNotQuoted() public {
         (address c0, address c1) = BPC.sortTokens(address(tokA), address(tokC));
-        mgrMock.setExpectedKey(c0, c1, POOL_FEE, TICK_SP, address(0));
+        mgrMock.setExpectedKey(c0, c1, POOL_FEE, V4_SP, address(0));
         Leg memory l = _v4Leg(AMT);
         l.auxId = bytes32(uint256(uint160(address(tokC))));
         _repool(l); // well-formed for (A, C): only the hop's pair can refuse it

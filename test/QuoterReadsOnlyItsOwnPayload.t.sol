@@ -68,6 +68,10 @@ contract QuoterReadsOnlyItsOwnPayloadTest is Test {
 
     uint24 constant POOL_FEE = 3000;
     int24 constant TICK_SP = 60;
+    // The V4 round trip runs at spacing 1: the shared manager stand-in pins the swap's limit to the far end
+    // of the reach (256 words of 256 spacings) and only knows reaches that end inside the tick range.
+    // At spacing 60 it refused, the venue never spoke, and the control below was red at 7201680.
+    int24 constant V4_SP = 1;
     uint256 constant AMT = 1e18;
     uint256 constant DECOY_OUT = 4_242e18;
     uint256 constant Q_OUT = 777e18;
@@ -91,6 +95,7 @@ contract QuoterReadsOnlyItsOwnPayloadTest is Test {
 
     function _v4Leg() internal view returns (Leg memory l) {
         l = _leg(BPC.KIND_V4, address(0));
+        l.tickSpacing = V4_SP;
         l.auxId = bytes32(uint256(uint160(address(tokB))));
         (address c0, address c1) = BPC.sortTokens(address(tokA), address(tokB));
         l.zeroForOne = address(tokA) == c0;
@@ -184,7 +189,7 @@ contract QuoterReadsOnlyItsOwnPayloadTest is Test {
         MockV4ManagerQ mgr = new MockV4ManagerQ();
         mgr.setQuoteOut(int256(Q_OUT));
         (address c0, address c1) = BPC.sortTokens(address(tokA), address(tokB));
-        mgr.setExpectedKey(c0, c1, POOL_FEE, TICK_SP, address(0));
+        mgr.setExpectedKey(c0, c1, POOL_FEE, V4_SP, address(0));
         hubMock.setV4PoolManager(address(mgr));
         assertEq(_exact(_v4Leg()), Q_OUT, "a callback-delivered V4 quote must be read");
     }

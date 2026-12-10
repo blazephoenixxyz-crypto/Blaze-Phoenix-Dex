@@ -109,6 +109,10 @@ struct Route {
     uint256 totalOut;
     uint256 singleOut;
     uint256 singleOutFloor;
+    /// @dev Each leg's `_legImpactBps` weighted by its share of its hop's input, averaged over the
+    ///      hops by their leg counts (not compounded). Measured on the reserve and concentrated arms;
+    ///      nominal (`DEFAULT_IMPACT_BPS`) on the V4, V4-native and wrapper arms. The Solver prices
+    ///      the floor it attests from it; the Router never reads this field (it measures `impactAcc`).
     uint256 expectedImpactBps;
     uint256 confidenceWad;
     uint256 estGas;
@@ -194,6 +198,14 @@ uint256 constant GATE_MAX_WRAPPERS = 4;
 /// @notice The Hub's bridge registry, as `feeCalendar` asks it (the mapping, never the array).
 interface IBridgeAskC {
     function isBridgeToken(address t) external view returns (bool);
+}
+
+/// @notice The PoolManager's `swap`, as `v4Fill` calls it (the one call of the Core that moves
+///         state).
+interface IV4SwapC {
+    struct Key { address currency0; address currency1; uint24 fee; int24 tickSpacing; address hooks; }
+    struct Params { bool zeroForOne; int256 amountSpecified; uint160 sqrtPriceLimitX96; }
+    function swap(Key calldata key, Params calldata params, bytes calldata hookData) external returns (int256 balanceDelta);
 }
 
 library BlazePhoenixCore {
@@ -316,7 +328,9 @@ library BlazePhoenixCore {
     ///         no slot0), so every attribute question answers "no" and every reader fails
     ///         closed. The Router executes it by IDENTITY (`_execV3Amt`), the Hub admits it
     ///         only as a MODE_CREATE2_V3 factory row (the Gate), and it is outside
-    ///         KINDS_EXECUTABLE until the Core carries a depth and quote producer for it.
+    ///         KINDS_EXECUTABLE: the Hub records no swap for it (the wrapper keeps its own use
+    ///         clock, read by Gate.vitalOf). Its quote, depth and psi are asked of the Gate
+    ///         (gateQuote, gatePsi, gatedOf, discoverWithGate), never of pool state.
     uint8   internal constant KIND_EXTERNAL    = 9;
 
     // ─── θ — the taxonomy as DATA ──────────────────────────────────────
@@ -731,6 +745,16 @@ library BlazePhoenixCore {
     ///      (the floor included); only the word 1 is "stable" (bounty #42).
     function solidlyStable(address pool) internal view returns (bool) {
         (bool ok, uint256 w) = _askWord(pool, abi.encodeWithSelector(0x22be3de1));
+        return ok && w == 1;
+    }
+
+    /// @dev Does the pair state a stable curve, under either name a pair answers it by: Solidly's
+    ///      `stable()` (0x22be3de1) or Camelot's `stableSwap()` (0x9e548b7f)? Only the word 1 is
+    ///      stable; no answer is the x*y=k pair. Read by the band's measured rival
+    ///      (`BlazePhoenixMath._measuredAbove`): Camelot's stable pairs answer only the second name.
+    function statesStableCurve(address pool) internal view returns (bool) {
+        if (solidlyStable(pool)) return true;
+        (bool ok, uint256 w) = _askWord(pool, abi.encodeWithSelector(0x9e548b7f));
         return ok && w == 1;
     }
 
@@ -1367,7 +1391,12 @@ library BlazePhoenixCore {
     function quoteV3Fee(address pool, uint24 cfgFee, uint24 dynFee, bool dyn)
         internal view returns (uint24)
     {
-        uint24 f = dyn ? 0 : getV3Fee(pool); // CL: the fee lives on the pool, asked now
+        return quoteV3FeeOf(dyn ? 0 : getV3Fee(pool), cfgFee, dynFee, dyn); // CL: the fee lives on the pool, asked now
+    }
+
+    /// @dev `quoteV3Fee` for a caller that already holds `f`, the pool's own answer to fee()
+    ///      (U1: one read per epoch; zero where it was not asked or did not answer).
+    function quoteV3FeeOf(uint24 f, uint24 cfgFee, uint24 dynFee, bool dyn) internal pure returns (uint24) {
         if (f != 0) return f;
         if (cfgFee != 0) return cfgFee;   // a pool whose fee() does not answer: the key
         if (dyn) return dynFee;           // Algebra: measured live fee
@@ -1915,9 +1944,9 @@ library BlazePhoenixCore {
     ///         (o18 > i18).
     function _quoteArms(QuoteCtx memory c, uint256 amountIn, uint256 bar, bool wantFee)
         private view
-        returns (uint256 out, uint256 depthWad, uint256 rank, uint256 hi, uint256 fee, uint256 mass)
+        returns (uint256 out, uint256 depthWad, uint256 rank, uint256 hi, uint256 fee, uint256 mass, uint256 used)
     {
-        if (amountIn == 0) return (0, 0, 0, 0, 0, 0);
+        if (amountIn == 0) return (0, 0, 0, 0, 0, 0, 0);
         // KIND_EXTERNAL: the Gate wrapper's one producer, identity first (`gateQuote`). Its
         // depth is the Gate's `vitalOf`, the registry fitness depth of the wrapper.
         if (c.kind == KIND_EXTERNAL) {
@@ -1934,8 +1963,18 @@ library BlazePhoenixCore {
                 uint256 i18 = to18(amountIn, _decIn(c));
                 uint256 o18 = to18(out, _decOther(c));
                 if (i18 != 0 && o18 > i18 && o18 / i18 < type(uint256).max / depthWad) mass = mulDiv(depthWad, o18, i18);
+                // The raise models a venue holding both sides at its price; the tokenOut it
+                // holds at its `venuePool` address is measured, and the measurement wins
+                // (min(modelled, measured)). A venue whose short side is already the tokenOut
+                // is weighed at what it holds, never at that side times the price. No answer
+                // from `venuePool()` is no measurement: the mass falls back to the Gate's word.
+                if (mass != depthWad) {
+                    (bool ok, uint256 vp) = _askWord(c.pool, abi.encodeWithSignature("venuePool()"));
+                    uint256 held = ok ? to18(balanceOf(c.tokenOther, address(uint160(vp))), _decOther(c)) : depthWad;
+                    if (held < mass) mass = held;
+                }
             }
-            return (out, depthWad, out, out, FEE_UNKNOWN, mass);
+            return (out, depthWad, out, out, FEE_UNKNOWN, mass, 0);
         }
         uint8 k = c.kind;
         // Tombstone 3 left this branch (an EIP-170 dead-code pass): the venue
@@ -1952,13 +1991,13 @@ library BlazePhoenixCore {
             // recoverable donation of tokenOut that captured the band. Asked here, every
             // consumer of this dispatcher (probe, split, single leg, Quoter) sees the lie as a
             // dead pool. Inert on an honest pair: reserves never exceed balances.
-            if (!heldBy(c.pool, c.tokenIn, rI, c.tokenOther, rO)) return (0, 0, 0, 0, 0, 0);
+            if (!heldBy(c.pool, c.tokenIn, rI, c.tokenOther, rO)) return (0, 0, 0, 0, 0, 0, 0);
             // UniV2/Sushi charge 0.30%. fee==0 (no fee list) -> 30 bps default,
             // so the quote matches the pool's x*y=k (else "K" revert on exec).
             uint24 v2fee = effV2Fee(c.fee);
             out      = outV2(amountIn, rI, rO, v2fee);
             depthWad = shortSide18(rI, _decIn(c), rO, _decOther(c));
-            return (out, depthWad, out, out, uint256(v2fee) * 100, to18(rO, _decOther(c)));
+            return (out, depthWad, out, out, uint256(v2fee) * 100, to18(rO, _decOther(c)), 0);
         }
         if (kindHas(k, A_CONC_POOL)) {
             // One read yields the price AND, for a dynamic-fee (Algebra) pool,
@@ -1994,13 +2033,13 @@ library BlazePhoenixCore {
             uint8 dOt3 = _decOther(c);
             (uint8 b0, uint8 b1) = c.zeroForOne ? (dIn3, dOt3) : (dOt3, dIn3);
             depthWad = depthFromL18(liq, sp, b0, b1);
-            return (out, depthWad, out, out, fee, outSide18(liq, sp, c.zeroForOne, dOt3));
+            return (out, depthWad, out, out, fee, outSide18(liq, sp, c.zeroForOne, dOt3), 0);
         }
         if (k == KIND_SOLIDLY) {
             (uint256 r0, uint256 r1) = getReserves(c.pool);
             (uint256 rI, uint256 rO) = c.zeroForOne ? (r0, r1) : (r1, r0);
             // Same door as the V2 arm (bounty #85): a pair holding less than it declares is dead.
-            if (!heldBy(c.pool, c.tokenIn, rI, c.tokenOther, rO)) return (0, 0, 0, 0, 0, 0);
+            if (!heldBy(c.pool, c.tokenIn, rI, c.tokenOther, rO)) return (0, 0, 0, 0, 0, 0, 0);
             // THE EXECUTOR'S ASK, from the executor's own producer. The pair is
             // never asked for its whole `getAmountOut`: `_execPairAmt` asks one
             // wei less, the rounding margin its K check needs, and on forks
@@ -2011,7 +2050,7 @@ library BlazePhoenixCore {
             // ninth wave). One function now answers both questions.
             (out, fee) = _solidlyAsk(c.pool, amountIn, c.tokenIn, c.zeroForOne, c.stable, c.fee, wantFee);
             depthWad = shortSide18(rI, _decIn(c), rO, _decOther(c));
-            return (out, depthWad, out, out, fee, to18(rO, _decOther(c)));
+            return (out, depthWad, out, out, fee, to18(rO, _decOther(c)), 0);
         }
         if (kindHasAny(k, A_CONC_SING)) {
             // Both V4 kinds quote identically and deliberately share this branch:
@@ -2048,7 +2087,22 @@ library BlazePhoenixCore {
     function universalQuoteRank(QuoteCtx memory c, uint256 amountIn, uint256 bar, bool wantFee)
         public view returns (uint256 out, uint256 depthWad, uint256 rank, uint256 hi)
     {
-        (out, depthWad, rank, hi, , ) = _quoteArms(c, amountIn, bar, wantFee);
+        (out, depthWad, rank, hi, , , ) = _quoteArms(c, amountIn, bar, wantFee);
+    }
+
+    /// @notice A SPLIT LEG'S QUOTE AND WHAT ITS WALK VERIFIED (I-CARRY): `universalQuoteRank` at
+    ///         bar 0, and `used`, the input that very walk spent when it stopped at the deep
+    ///         limit with input left. For every kind, every context and every amountIn:
+    ///         `hi > rank` implies `used == v4Stop(c, amountIn).used`, and `used <= amountIn`.
+    ///         Zero on a kind that has no walk, on a hooked key and where the quote took no walk.
+    /// @dev    One walk answers both questions. The Solver's split asked `v4Stop` for the
+    ///         figure the quote's own walk had just produced and dropped, a second deep walk
+    ///         of the same book in the same frame (test/CoreQuoteLegCarriesItsWalk.t.sol,
+    ///         test/SplitCutLegWalksItsBookOnce.t.sol).
+    function universalQuoteLeg(QuoteCtx memory c, uint256 amountIn)
+        public view returns (uint256 out, uint256 rank, uint256 hi, uint256 used)
+    {
+        (out, , rank, hi, , , used) = _quoteArms(c, amountIn, 0, false);
     }
 
     /// @notice WHAT THE BAND READS OFF A PROBE (MED, 2026-10-28): `universalQuoteRank` at bar 0 -
@@ -2083,8 +2137,11 @@ library BlazePhoenixCore {
     ///         (`rnd`): a concentrated arm spends at most 1/o of it there (its floor and the
     ///         zeroForOne lift pull opposite ways; the Solidly -1 is another arm's)
     ///         (2026-10-28: without the first a 62-wei probe behind a 54.66% fee read 0.42% under
-    ///         its spot with e = 1.25e-6, test/MedianProbeErrorBound.t.sol). NOT BOUNDED here,
-    ///         and written down as limits: a V4 walk that crosses into thinner ticks, a Solidly
+    ///         its spot with e = 1.25e-6, test/MedianProbeErrorBound.t.sol). A V4 walk that crosses into
+    ///         thinner ticks is MEASURED (the block at the end: the walked shortfall under the
+    ///         spot at rest, whenever it exceeds the model; test/V4BandProbeBound.t.sol). NOT
+    ///         BOUNDED here, and written down as limits: a singleton probe whose spot output
+    ///         does not fit 128 bits (the model stays), a Solidly
     ///         stable curve away from both of its asymptotes, a V3 range whose L is above 2^96
     ///         (its sqrt price floors then move the output by L / 2^96 wei), and a Gate wrapper's
     ///         impact (no reserve to read; its rounding is counted, and impact only lowers a rate,
@@ -2114,7 +2171,7 @@ library BlazePhoenixCore {
         public view returns (uint256 mass, uint256 rank, uint256 fee, uint256 err, uint256 errOrder)
     {
         uint256 depthWad;
-        (, depthWad, rank, , fee, mass) = _quoteArms(c, amountIn, bar, wantFee);
+        (, depthWad, rank, , fee, mass, ) = _quoteArms(c, amountIn, bar, wantFee);
         if (rank == 0) return (mass, 0, fee, WAD, WAD);
         // The rounding terms, at the probe (the size that was quoted): both bounds carry them.
         uint256 rnd = (3 * WAD + 2 * amountIn) / rank + 1;
@@ -2137,13 +2194,30 @@ library BlazePhoenixCore {
             uint256 mOrder = aOrder < oOrder ? aOrder : oOrder;
             errOrder = n == 0 || mOrder >= depthWad ? WAD : rnd + 3 * WAD / n + mulDivUp(mOrder, WAD, depthWad);
         }
+        // THE WALKED ARM'S BOUND IS MEASURED (V4-BAND, 2026-11-24). A singleton book's rate is
+        // walked through its own ticks while the terms above model it from the depth at the
+        // current price: where the walk crosses into thinner ticks the shortfall under the spot
+        // is the walk's own figure, and the measure wins (max). `_v4Ceil(0, ..)` is the probe's
+        // fee-net output at the price at rest, rounded up; rank carries the same fee, so
+        // 1 - rank / spot is the fee-free shortfall. Both bounds rise, so errOrder >= err holds.
+        if (kindHasAny(c.kind, A_CONC_SING)) {
+            (address b0, address b1) = sortTokens(c.tokenIn, c.tokenOther);
+            (uint160 sp, , , , ) = v4SqrtAndLiq(c.v4Manager, computeV4PoolId(b0, b1, c.fee, c.tickSpacing, c.hooks));
+            uint256 spot = _v4Ceil(0, amountIn, uint24(fee), sp, c.zeroForOne);
+            // 2^128 - 1 is `_v4Ceil` saturated, a ceiling and not a spot: no measure, the model stays.
+            if (spot < type(uint128).max && spot > rank) {
+                spot = mulDivUp(spot - rank, WAD, spot);
+                if (spot > err) err = spot;
+                if (spot > errOrder) errOrder = spot;
+            }
+        }
         if (err > WAD) err = WAD;   // packed in 64 bits by the Solver: past WAD it would spill into errOrder's
     }
 
     /// @dev The V4 arm of `_quoteArms`, the one producer for both entry points.
     function _v4Quote(QuoteCtx memory c, uint256 amountIn, uint256 bar)
         private view
-        returns (uint256 out, uint256 depthWad, uint256 rank, uint256 hi, uint256 fee, uint256 mass)
+        returns (uint256 out, uint256 depthWad, uint256 rank, uint256 hi, uint256 fee, uint256 mass, uint256 used)
     {
         // H12 (2026-10-19). On a dynamic-fee key the hook with BEFORE_SWAP_FLAG (1 << 7)
         // sets the swap's LP fee by what it RETURNS (v4-core Pool.swap: the override wins
@@ -2152,7 +2226,7 @@ library BlazePhoenixCore {
         // pool's own swap, so slot0 is the fee charged. The Router's in-frame promise
         // (`v4LegOut`) is untouched: a caller-built leg keeps its floors and userMinOut.
         if (c.fee == 0x800000) {
-            if (uint160(c.hooks) & 0x80 != 0) return (0, 0, 0, 0, 0, 0);
+            if (uint160(c.hooks) & 0x80 != 0) return (0, 0, 0, 0, 0, 0, 0);
         }
         {
             (address s0, address s1) = sortTokens(c.tokenIn, c.tokenOther);
@@ -2161,7 +2235,7 @@ library BlazePhoenixCore {
                 v4SqrtAndLiq(c.v4Manager, pid);
             // sp == 0 needs no branch of its own: the walk re-reads this slot0 word and
             // answers zeros, and depthFromL18 is 0 at sp == 0.
-            if (liq == 0) return (0, 0, 0, 0, 0, 0);
+            if (liq == 0) return (0, 0, 0, 0, 0, 0, 0);
             // THE WALK, for ranking and for the promise alike. The single-tick form assumed
             // the current liquidity went on for ever: it ranked a pool holding one tick of
             // range as deep and let it take the whole route (dex-19, ninth wave), while its
@@ -2172,7 +2246,11 @@ library BlazePhoenixCore {
             // and liquidity beyond the current range is counted where it is. V2 has no ticks
             // to walk and needs none: its curve is its whole book.
             fee = effV4Fee(c.fee, lpF, pF, c.zeroForOne);
-            (out, rank, hi) = _v4Walk(c.v4Manager, pid, amountIn, uint24(fee), c.tickSpacing, c.zeroForOne, bar, V4_WALK_MAX_STEPS);
+            (out, rank, hi, used, , , ) = _v4Walk(c.v4Manager, pid, amountIn, uint24(fee), c.tickSpacing, c.zeroForOne, bar, V4_WALK_MAX_STEPS);
+            // What a split leg may carry of a walk cut at the deep limit (`universalQuoteLeg`):
+            // the input that walk spent. A hook is not modelled, so the walk of a hooked book
+            // verified none of it (as `v4Stop` answers).
+            if (c.hooks != address(0)) used = 0;
             // Same token-denomination as the V3 branch above: the band anchor
             // compares depths[] ACROSS families, so a V4 pool reporting raw L
             // (sqrt scale) would out-anchor an equally-deep V2 pool by
@@ -2293,6 +2371,11 @@ library BlazePhoenixCore {
     ///      bitmap word). An order still unspent after the last one is quoted for what
     ///      the walk reached - an understatement, the safe side of a promise.
     uint256 internal constant V4_WALK_MAX_STEPS = 16;
+    /// @dev The funnel's horizon (I-FUNNEL-STRETCHES): the stretches read of each singleton book,
+    ///      its current tick and the next. ONE number for the two readers of a book's held mass,
+    ///      the funnel (`Solver._heldBooks`) and the split's weight (`v4HeldMass`): a row is
+    ///      seated and fed on the same reading (EQ-W).
+    uint256 internal constant FUNNEL_STRETCHES = 2;
     /// @dev Steps of the DEEP walk, for RANKING only (S2, Seavia Resources). Sixteen stretches
     ///      are a safe PROMISE and an unsafe RANKING: anyone may mint one-wei positions on the
     ///      ticks beneath an honest pool's price (`modifyLiquidity` has no access control), and
@@ -2497,7 +2580,7 @@ library BlazePhoenixCore {
         address manager, bytes32 poolId, uint256 amountIn, uint24 fee, int24 tickSpacing, bool zeroForOne
     ) public view returns (uint256 out) {
         if (poolId == bytes32(0)) (fee, tickSpacing) = (getV3Fee(manager), int24(int256(_v3Get(manager, 0xd0c93a7c, 0, 0))));
-        (out, , ) = _v4Walk(manager, poolId, amountIn, fee, tickSpacing, zeroForOne, type(uint256).max, V4_WALK_MAX_STEPS);
+        (out, , , , , , ) = _v4Walk(manager, poolId, amountIn, fee, tickSpacing, zeroForOne, type(uint256).max, V4_WALK_MAX_STEPS);
     }
 
     /// @dev The gas `swapBestExactIn` (Router) hands the Solver for the in-transaction
@@ -2550,17 +2633,46 @@ library BlazePhoenixCore {
     function v3PaysOnBudget(address pool, uint256 amountIn, bool zeroForOne, uint256 f, uint256 reads)
         public view returns (uint256, uint256 left)
     {
+        return _v3Pays(pool, amountIn, zeroForOne, f, reads, V3_FEE_UNREAD);
+    }
+
+    /// @dev "fee() was not asked in this epoch": out of band, above any uint24 a pool can answer.
+    uint256 internal constant V3_FEE_UNREAD = type(uint256).max;
+
+    /// @dev The largest amount `v3PaysOnBudget` answers for, on every book: 2^(256 - 96) - 1.
+    ///      DERIVED from the walk's own products, for every L >= 1, P < 2^160 and fee in
+    ///      [1, 1e6) (a fee of 0 is the band before any product), with r <= a the input left:
+    ///        `outV3`, token1 in:  r' = r (1e6 - fee) / 1e6,  P + r' 2^96 / L  in one word
+    ///            a <= 2^160 - 1  =>  r' 2^96 / L + P <= 2^256 (1 - 1e-6) + 2^160 < 2^256
+    ///        `outV3`, both ways:  r (1e6 - fee)  in one word, from 2^256 / 999999 down
+    ///        `_v4Step`:  used <= r (a 512-bit product; the fee rounded up still fits), and the
+    ///            price it moves to is asked only for an input under the stretch's own.
+    ///      Past it a book of one wei of liquidity reverts the walk (panic 0x11) a pip above:
+    ///      test/V3PaysAmountCeiling.t.sol measures that edge and fuzzes every book under it.
+    ///      A ceiling travels with what it limits: a reader that must answer asks only inside
+    ///      it (`BlazePhoenixMath._walkedAbove`).
+    uint256 internal constant V3_PAY_MAX_IN = type(uint160).max;
+
+    /// @dev `v3PaysOnBudget`, with the read the caller already made travelling in (U1: inside one
+    ///      epoch the same read returns the same bytes, so it is made once). `feeRead` is what
+    ///      `getV3Fee(pool)` answered to the caller, or V3_FEE_UNREAD and it is asked here. The
+    ///      budget `left` counts the reads the walk is owed, as before: a carried read is one.
+    function _v3Pays(address pool, uint256 amountIn, bool zeroForOne, uint256 f, uint256 reads, uint256 feeRead)
+        private view returns (uint256, uint256 left)
+    {
         left = reads;
         if (left < 6 || amountIn == 0) return (f, left);
         left -= 2;
-        uint24 fee = getV3Fee(pool);
+        uint24 fee = feeRead > 0xffffff ? getV3Fee(pool) : uint24(feeRead);
         int24 ts = int24(int256(_fedRead(pool, 5, 0)));
         if (fee == 0 || fee >= 1_000_000 || ts <= 0) return (f, left);
         --left;
-        uint160 sp = uint160(_fedRead(pool, 0, 0));
+        // slot0() once: the price and the tick are two words of the same answer (U1).
+        (uint256 sp0, uint256 tk0) = _fedSlot0(pool);
+        uint160 sp = uint160(sp0);
         if (sp == 0) return (f, left);
         left -= 2;
-        int24 tick = int24(uint24(_fedRead(pool, 1, 0)));
+        int24 tick = int24(uint24(tk0));
         uint128 liq = uint128(_fedRead(pool, 2, 0));
         // A tick past the price bounds belongs to no price: the band. This walk runs outside the
         // rebuild's self-call, so it must answer, never revert (`_v4NextTick` overflows on the
@@ -2603,13 +2715,67 @@ library BlazePhoenixCore {
         return (out < f ? out : f, left);
     }
 
+    /// @dev The walk's slot0() read, both words from ONE call (U1). INVARIANT: every read the
+    ///      walk is fed holds ASK_GAS_FLOOR first, so it is forwarded its whole GAS_CAP or the
+    ///      frame reverts empty; the floor is `_fedRead`'s, the one guard of the family (k = 6:
+    ///      the guard and no read). The calldata, the gas and the at-least guards are the ones
+    ///      `_book` applies to word 0 (the price) and to word 1 (the tick), each on its own
+    ///      length: a short answer reads as zero, never as what the memory held before.
+    function _fedSlot0(address pool) private view returns (uint256 sp, uint256 tick) {
+        _fedRead(pool, 6, 0); // the floor before slot0
+        assembly ("memory-safe") {
+            let m := mload(0x40)
+            mstore(m, shl(224, 0x3850c7bd))
+            mstore(add(m, 4), 0)
+            if staticcall(GAS_CAP, pool, m, 36, m, 64) {
+                if gt(returndatasize(), 31) { sp := mload(m) }
+                if gt(returndatasize(), 63) { tick := mload(add(m, 0x20)) }
+            }
+        }
+    }
+
     /// @dev One read of `v3PaysOnBudget`, ASK_GAS_FLOOR held first: `k` as `_book` takes it on a
     ///      V3-shaped pool, 5 its tickSpacing(); 6 reads nothing (the guard before a bitmap word,
-    ///      which `_v4NextTick` reads itself).
+    ///      which `_v4NextTick` reads itself, and before `_fedSlot0`).
     function _fedRead(address pool, uint256 k, int256 arg) private view returns (uint256) {
         assembly ("memory-safe") { if lt(gas(), ASK_GAS_FLOOR) { revert(0, 0) } }
         if (k == 5) return _v3Get(pool, 0xd0c93a7c, 0, 0);
         return k == 6 ? 0 : _book(pool, 0, k, arg);
+    }
+
+    /// @dev ANSWERS, for every V3-shaped pool:
+    ///        answers(pool) <=> tickBitmap(int16) returns a word and ticks(int24) returns two
+    ///      the two getters the walk reads past its opening, on `_book`'s selectors, gas and
+    ///      lengths (ticks' liquidityNet is its second word). `_v3Get` reads a getter that is not
+    ///      answered as zero, so the walk of such a pool follows a book with no ticks and ends on
+    ///      the single-range model: under the promise's cap `f` that is the band it already
+    ///      had, but a reader with no cap must not take it for the book (absent is not a value).
+    ///      That reader asks here (`BlazePhoenixMath._walkedAbove`). The getters are asked at
+    ///      argument 0, not at each word the walk read: the question is "is this a book", and a
+    ///      pool that answers word 0 and not another is not told apart
+    ///      (test/WalkedRivalSelectUnit.t.sol pins that limit).
+    ///      ACCEPTED LIMIT (decision #113, 2026-12-10): that limit stays. Its one reader asks
+    ///      only a pool something attests (the sweep, the curated tier or a registered factory's
+    ///      derivation), so it reaches attested code alone; closing it would put the signal
+    ///      inside the walk every other reader shares (`v3PaysOnBudget`).
+    ///      FED: ASK_GAS_FLOOR is held before each ask, as before every read of the walk (R1),
+    ///      so for every gas the frame is handed the answer is the pool's or an empty revert,
+    ///      never "not a book" off a starved ask
+    ///      (test/V3BookAnswersNeverOffAStarvedRead.t.sol, mutant [L1-r]).
+    function v3BookAnswers(address pool) internal view returns (bool) {
+        return _answers(pool, 0x5339c296, 32) && _answers(pool, 0xf30dba93, 64);
+    }
+
+    /// @dev `pool` answers getter `sel(0)` with at least `n` bytes.
+    function _answers(address pool, uint256 sel, uint256 n) private view returns (bool ok) {
+        _fedRead(pool, 6, 0); // the floor before the ask
+        assembly ("memory-safe") {
+            let m := mload(0x40)
+            mstore(m, shl(224, sel))
+            mstore(add(m, 4), 0)
+            ok := staticcall(GAS_CAP, pool, m, 36, 0, 0)
+            ok := and(ok, iszero(lt(returndatasize(), n)))
+        }
     }
 
     /// @notice The same walk, for RANKING. `lo` is `v4WalkOut` - the sixteen-stretch figure, the
@@ -2633,36 +2799,292 @@ library BlazePhoenixCore {
         address manager, bytes32 poolId, uint256 amountIn, uint24 fee, int24 tickSpacing, bool zeroForOne,
         uint256 bar
     ) public view returns (uint256 lo, uint256 rank, uint256 hi) {
-        return _v4Walk(manager, poolId, amountIn, fee, tickSpacing, zeroForOne, bar, V4_WALK_MAX_STEPS);
+        (lo, rank, hi, , , , ) = _v4Walk(manager, poolId, amountIn, fee, tickSpacing, zeroForOne, bar, V4_WALK_MAX_STEPS);
     }
 
-    /// @notice What a singleton book HOLDS of tokenOut over its first `n` stretches (n <= 16):
+    /// @notice Where the deep walk of a hookless V4 book stops for `amountIn`, every truncated
+    ///         quote resolved (bar 0): its ranking figure, the input its V4_WALK_DEEP_STEPS
+    ///         stretches spent, the sqrt price they reached and the fee they charged
+    ///         (`effV4Fee`). `sStop == 0` when the walk finished (exact), the book ended or could
+    ///         not be read: no tail past it to bound. A hooked key answers zeros.
+    function v4Stop(QuoteCtx memory c, uint256 amountIn)
+        public view returns (uint256 rank, uint256 used, uint160 sStop, uint24 fee)
+    {
+        (rank, used, sStop, fee, , , , ) = v4StopQuote(c, amountIn);
+    }
+
+    /// @notice ONE WALK OF A HOOKLESS V4 BOOK, BOTH ITS ANSWERS (I-BAR). The stop, as `v4Stop`
+    ///         gives it (`sRank`, `used`, `sStop`, `fee`), and the quote of the same amount, as
+    ///         `universalQuoteRank` gives it at bar 0 (`out`, `rank`, `hi`), with `cp`, the
+    ///         ceiling that walk computed where the promise ends (0: it did not get there).
+    ///         For every hookless singleton context c, every amountIn and every bar:
+    ///         `universalQuoteRank(c, amountIn, bar)` == `atBar(out, rank, hi, cp, bar)`.
+    /// @dev    The two answers are not one question: the quote of a book with no liquidity at
+    ///         its price is zeros (`_v4Quote`), its stop is not. A hooked key answers zeros.
+    function v4StopQuote(QuoteCtx memory c, uint256 amountIn)
+        public view
+        returns (uint256 sRank, uint256 used, uint160 sStop, uint24 fee, uint256 out, uint256 rank, uint256 hi, uint256 cp)
+    {
+        if (c.hooks != address(0)) return (0, 0, 0, 0, 0, 0, 0, 0);
+        (address s0, address s1) = sortTokens(c.tokenIn, c.tokenOther);
+        bytes32 pid = computeV4PoolId(s0, s1, c.fee, c.tickSpacing, c.hooks);
+        (, uint128 liq, uint24 lpF, uint24 pF, ) = v4SqrtAndLiq(c.v4Manager, pid);
+        fee = effV4Fee(c.fee, lpF, pF, c.zeroForOne);
+        (out, sRank, hi, used, sStop, cp, ) = _v4Walk(c.v4Manager, pid, amountIn, fee, c.tickSpacing, c.zeroForOne, 0, V4_WALK_MAX_STEPS);
+        if (liq == 0) (out, hi, cp) = (0, 0, 0);
+        else rank = sRank;
+    }
+
+    /// @notice A WALK'S QUOTE AT ANY BAR, OFF ITS QUOTE AT BAR 0 (I-BAR). The walk reads `bar`
+    ///         once, where the promise ends: it stops there when the ceiling `cp` it computes
+    ///         does not clear `bar`, and is the walk at bar 0 slot for slot otherwise. So for
+    ///         every kind, every context, every amount and every bar the quote at `bar` is the
+    ///         quote at bar 0 (`out`, `rank`, `hi`) with the ranking cut back to the promise
+    ///         when `cp <= bar`. A quote with no walk has `cp == 0` and is the same at every bar.
+    function atBar(uint256 out, uint256 rank, uint256 hi, uint256 cp, uint256 bar)
+        internal pure returns (uint256, uint256, uint256)
+    {
+        if (cp == 0 || cp > bar) return (out, rank, hi);
+        if (bar != type(uint256).max) return (out, out, cp);
+        return (out, out, out > type(uint128).max ? out : type(uint128).max);
+    }
+
+    /// @notice The price limit a V4 leg carries in the high bits of its `auxId`: bit 184 set,
+    ///         the limit tick (int24) in bits 160..183. Every reader masks `auxId` to its low 160
+    ///         bits (the other token), so an unlimited leg is the leg it always was.
+    function v4Limit(bytes32 auxId) internal pure returns (bool on, int24 tick) {
+        uint256 a = uint256(auxId);
+        on = (a >> 184) & 1 != 0;
+        tick = int24(uint24(a >> 160));
+    }
+
+    /// @notice What `x` of input pays at sqrt price `sp` after `fee` (ppm), rounded UP: the
+    ///         most any unit of a swap that ends at or before `sp` can pay (see `_v4Ceil`).
+    ///         Saturates at 2^128 - 1, the most a V4 swap settles.
+    function v4ValueAt(uint256 x, uint24 fee, uint160 sp, bool zeroForOne) public pure returns (uint256) {
+        return _v4Ceil(0, x, fee, sp, zeroForOne);
+    }
+
+    /// @notice The limit of a price-limited V4 leg: the last tick, in the swap's direction, whose
+    ///         rate after `fee` still pays `z` per 1e18 of input (`v4ValueAt`), found by bisection
+    ///         over the whole tick range. The rate falls monotonically along the swap's direction,
+    ///         so every unit filled before the limit pays at least `z`. `ok` is false when the
+    ///         rate at `sStop`, where the deep walk stopped, already pays less than `z`.
+    function v4LimitTick(uint256 z, uint24 fee, uint160 sStop, bool zeroForOne)
+        public pure returns (bool ok, int24 tick)
+    {
+        if (_v4Ceil(0, 1e18, fee, sStop, zeroForOne) < z) return (false, 0);
+        int256 lo = V4_MIN_TICK;
+        int256 hi = V4_MAX_TICK;
+        while (lo < hi) {
+            int256 mid = zeroForOne ? lo + (hi - lo) / 2 : hi - (hi - lo) / 2;
+            bool pays = _v4Ceil(0, 1e18, fee, sqrtPriceAtTick(int24(mid)), zeroForOne) >= z;
+            if (zeroForOne) { if (pays) hi = mid; else lo = mid + 1; }
+            else { if (pays) lo = mid; else hi = mid - 1; }
+        }
+        return (true, int24(lo));
+    }
+
+    /// @notice What a hop whose first leg is price-limited promises: that leg's verified `rank`
+    ///         pro rata to the part of the hop's input `xE` its verified input `used` covers,
+    ///         plus `eOut`, what the exact legs promise for all of `xE`, pro rata to the rest.
+    ///         The Solver builds the hop on it and reads it again when it rewrites its legs'
+    ///         quotes, so the hop's figure and its legs' never part.
+    function limitedHopOut(uint256 rank, uint256 used, uint256 eOut, uint256 xE) internal pure returns (uint256) {
+        uint256 a = used < xE ? used : xE;
+        return (a == 0 ? 0 : mulDiv(rank, a, used)) + (xE == 0 ? 0 : mulDiv(eOut, xE - a, xE));
+    }
+
+    /// @notice The next window of a price-limited V4 leg: the sqrt price where it stops, the
+    ///         nearer of the leg's limit tick and V4_WALK_DEEP_STEPS spacings past the pool's
+    ///         current tick (initialized ticks sit on spacing multiples, so one window crosses
+    ///         at most V4_WALK_DEEP_STEPS + 1 stretches: the multiples inside it cut it in one more,
+    ///         and going down a stop on an initialized tick is crossed too), the limit's sqrt price
+    ///         and the fee the leg pays (`effV4Fee`). `stop == 0` when the price already sits at or past the stop:
+    ///         nothing is left to fill on this side of the limit.
+    function v4Window(address mgr, bytes32 pid, uint24 keyFee, int24 spacing, bool zeroForOne, int24 limTick)
+        public view returns (uint160 stop, uint160 limSqrt, uint24 fee)
+    {
+        (uint160 sp, , uint24 lpF, uint24 pF, int24 tick) = v4SqrtAndLiq(mgr, pid);
+        fee = effV4Fee(keyFee, lpF, pF, zeroForOne);
+        if (limTick < V4_MIN_TICK) limTick = V4_MIN_TICK;
+        if (limTick > V4_MAX_TICK) limTick = V4_MAX_TICK;
+        limSqrt = sqrtPriceAtTick(limTick);
+        if (limSqrt < MIN_SQRT_PRICE_PLUS_ONE) limSqrt = MIN_SQRT_PRICE_PLUS_ONE;
+        if (limSqrt > MAX_SQRT_PRICE_MINUS_ONE) limSqrt = MAX_SQRT_PRICE_MINUS_ONE;
+        int256 w = int256(spacing) * int256(V4_WALK_DEEP_STEPS);
+        int256 t = zeroForOne ? int256(tick) - w : int256(tick) + w;
+        stop = (zeroForOne ? t > limTick : t < limTick) ? sqrtPriceAtTick(int24(t)) : limSqrt;
+        if (sp == 0 || (zeroForOne ? sp <= stop : sp >= stop)) stop = 0;
+    }
+
+    /// @notice The swap(s) of one V4 leg inside the Router's unlock: one swap to the far end
+    ///         of its reach (`_v4FarSqrt`: the extreme price, when that is nearer), or, for a
+    ///         price-limited leg, window by window (`_v4Rounds`). `data` is what
+    ///         `Router._execV4Amt` encoded; `owe`/`recv` are what the leg owes the PoolManager
+    ///         and is owed by it, for the Router to settle and take.
+    /// @dev    The FIRST function of the Core that changes state: every other one reads and
+    ///         measures. It is reached only by DELEGATECALL from the Router's `unlockCallback`,
+    ///         so `swap` is called in the Router's frame, with the Router as `msg.sender`, on the
+    ///         manager the Router authenticated and inside the unlock it opened. The trust does
+    ///         not move: this is the same linked library that already runs in the Router's
+    ///         context on every call, with the authority the Router already gave it; no new
+    ///         contract, address or caller gains a power. The Core does not refuse here: a swap
+    ///         it cannot accept is returned as `owe == type(uint256).max` (fail closed, no
+    ///         amount is that large: a delta is an int128), and the Router's one line
+    ///         `if (owe > amt) revert RouterE(8)` turns it into the refusal.
+    function v4Fill(address mgr, bytes calldata data)
+        public returns (address c0, bool zfo, uint256 owe, uint256 recv)
+    {
+        (IV4SwapC.Key memory key, bool z, uint256 amt, bytes memory hookData, uint256 lim, uint256 bar, uint256 floor)
+            = abi.decode(data, (IV4SwapC.Key, bool, uint256, bytes, uint256, uint256, uint256));
+        (owe, recv) = lim == 0
+            ? _v4Swap(mgr, key, z, amt, _v4FarSqrt(mgr, key, z), hookData)
+            : _v4Rounds(mgr, key, z, amt, int24(uint24(lim)), bar, floor);
+        (c0, zfo) = (key.currency0, z);
+    }
+
+    /// @dev The limit of an exact leg's one swap (I-V4-REACH): the stop of ONE window
+    ///      (`v4Window`, the producer of every V4 leg's stops) as wide as V4_WALK_DEEP_STEPS
+    ///      bitmap words (256 spacings each) from the tick the pool is at when the leg runs,
+    ///      with the extreme tick of its side for the limit it does not have. A plan's deepest
+    ///      walk reads V4_WALK_DEEP_STEPS stretches and a stretch never leaves its word
+    ///      (`_v4NextTick`), so no plan can have read a price past it. The bound is on the
+    ///      PRICE: with t the tick the pool is at when the leg runs,
+    ///          price after the leg is not past sqrtPriceAtTick(t -+ V4_WALK_DEEP_STEPS * 256 * spacing)
+    ///      (slot0's tick index reads one under that tick when a swap going down ends on it),
+    ///      and the pool's swap reads at most V4_WALK_DEEP_STEPS bitmap words for the leg,
+    ///      whatever book a third party left between the plan and the fill. Words, not ticks:
+    ///      every initialized tick inside the reach is still crossed by the pool's own swap.
+    function _v4FarSqrt(address mgr, IV4SwapC.Key memory key, bool zfo) private view returns (uint160 far) {
+        (far, , ) = v4Window(mgr, computeV4PoolId(key.currency0, key.currency1, key.fee, key.tickSpacing, key.hooks),
+            key.fee, key.tickSpacing * 256, zfo, zfo ? V4_MIN_TICK : V4_MAX_TICK);
+    }
+
+    /// @dev A price-limited leg fills window by window (`v4Window`: at most
+    ///      V4_WALK_DEEP_STEPS spacings each, never past the limit), at most V4_WALK_DEEP_STEPS
+    ///      of them: the same reach as the exact leg's (I-V4-REACH, `_v4FarSqrt`), counted in
+    ///      windows, since a window never moves the tick more than one word and one tick:
+    ///          |tick after the leg - tick before it| <= V4_WALK_DEEP_STEPS * (256 * spacing + 1).
+    ///      Inside that it goes on while
+    ///          o > 0  and  (owe < floor  or  o >= v4ValueAt(t, fee, limit) + bar):
+    ///      a window that pays out nothing ends the leg wherever it is (the price of a book
+    ///      with nothing in it moves for free, so the way to the limit is not the leg's to
+    ///      walk); up to `floor` (the input its quote verified) a window that pays goes on;
+    ///      past it, a window must pay at least `bar` above what its input is worth at the
+    ///      limit price. Where the leg stops, the rest of the hop's input goes to its exact
+    ///      legs. Every unit it fills before the limit pays at least the limit's rate, so
+    ///      where it stops changes gas, not that bound.
+    function _v4Rounds(
+        address mgr, IV4SwapC.Key memory key, bool zfo, uint256 amt, int24 limTick, uint256 bar, uint256 floor
+    ) private returns (uint256 owe, uint256 recv) {
+        bytes32 pid = computeV4PoolId(key.currency0, key.currency1, key.fee, key.tickSpacing, key.hooks);
+        for (uint256 n; n < V4_WALK_DEEP_STEPS; ++n) {
+            (uint160 stop, uint160 limSqrt, uint24 fee) = v4Window(mgr, pid, key.fee, key.tickSpacing, zfo, limTick);
+            if (stop == 0) break;
+            (uint256 t, uint256 o) = _v4Swap(mgr, key, zfo, amt - owe, stop, "");
+            // A window charged more than what was left of the leg (which the refused swap's
+            // `t` always is) refuses the whole leg, whatever the earlier windows filled.
+            if (t > amt - owe) return (type(uint256).max, 0);
+            owe += t;
+            recv += o;
+            if (owe >= amt || stop == limSqrt) break;
+            if (o == 0 || (owe >= floor && o < v4ValueAt(t, fee, limSqrt, zfo) + bar)) break;
+        }
+    }
+
+    /// @dev One V4 swap of exact input `amt` to `limit`: what it owes and what it received;
+    ///      `owe == type(uint256).max` when the deltas carry the wrong sign.
+    function _v4Swap(
+        address mgr, IV4SwapC.Key memory key, bool zfo, uint256 amt, uint160 limit, bytes memory hookData
+    ) private returns (uint256 owe, uint256 recv) {
+        int256 bd = IV4SwapC(mgr).swap(key, IV4SwapC.Params({
+            zeroForOne:        zfo,
+            amountSpecified:   -int256(amt),
+            sqrtPriceLimitX96: limit
+        }), hookData);
+        // V4 returns a packed BalanceDelta: amount0 high 128 bits, amount1 low
+        // 128 bits, each int128. The mock returned two int256s; the real
+        // PoolManager packs them. This was only visible on a real fork.
+        int256 d0 = int256(int128(bd >> 128));
+        int256 d1 = int256(int128(bd));
+        int256 owedDelta     = zfo ? d0 : d1;
+        int256 receivedDelta = zfo ? d1 : d0;
+        if (owedDelta > 0 || receivedDelta < 0) return (type(uint256).max, 0);
+        owe  = uint256(-owedDelta);
+        recv = uint256(receivedDelta);
+    }
+
+    /// @notice What a singleton book HOLDS of tokenOut over its first `n` stretches (n is in
+    ///         1..16; its one caller passes a constant, the Solver's FUNNEL_STRETCHES):
     ///         the output of an unbounded, fee-free walk, raw units of tokenOut. The Solver's
     ///         funnel (`_heldBooks`) reads it on a fixed horizon of two stretches a book, so what
     ///         it reads of a book is never a figure the book declares (I-FUNNEL-STRETCHES).
     function v4Held(address manager, bytes32 poolId, int24 tickSpacing, bool zeroForOne, uint256 n)
         public view returns (uint256 held)
     {
-        (, held, ) = _v4Walk(manager, poolId, type(uint256).max, 0, tickSpacing, zeroForOne, type(uint256).max, n);
+        (, held, , , , , ) = _v4Walk(manager, poolId, type(uint256).max, 0, tickSpacing, zeroForOne, type(uint256).max, n);
     }
 
     /// @notice A singleton book's vote in the Solver's depth-weighted median (`Solver._heldShare`
     ///         carries the full rationale): the depth `d` scaled by held/vOut, where `held` is the
     ///         output the book holds over the stretches the walk reads and `vOut` the virtual
     ///         output side at the current price, both raw units of tokenOut. Only ever lowers `d`,
-    ///         never to zero. `bar` is the walk's ranking gate (`v4WalkRank`): the maximum reads
+    ///         never to zero. `mass` is the book's weight in the split (EQ-W, `v4Mass`) off the
+    ///         same walk: what it held when the funnel's horizon closed (`_v4Walk`'s `fun`). `bar` is the walk's ranking gate (`v4WalkRank`): the maximum reads
     ///         the sixteen-stretch held, `0` the deep one (S2).
     /// @dev    Internal: it compiles into its one caller, `BlazePhoenixMath._heldShare`, so the
     ///         Math links no Core and the walk it needs ships in the Math (size: Core -2,900 B).
     function v4HeldShare(
         address manager, bytes32 poolId, int24 tickSpacing, bool zeroForOne, uint256 d, uint256 bar
-    ) internal view returns (uint256) {
+    ) internal view returns (uint256 share) {
+        (share, ) = v4HeldVote(manager, poolId, tickSpacing, zeroForOne, d, bar);
+    }
+
+    /// @dev `v4HeldShare` and, off the same walk, the book's mass in the split (EQ-READ: one walk,
+    ///      both figures). The Math's vote calls this one; `v4HeldShare` is the share alone.
+    function v4HeldVote(
+        address manager, bytes32 poolId, int24 tickSpacing, bool zeroForOne, uint256 d, uint256 bar
+    ) internal view returns (uint256 share, uint256 mass) {
         (uint160 sp, uint128 liq, , , ) = v4SqrtAndLiq(manager, poolId);
         uint256 vOut = mulDiv(liq, zeroForOne ? sp : Q96, zeroForOne ? Q96 : sp);
-        (, uint256 held, ) = _v4Walk(manager, poolId, type(uint256).max, 0, tickSpacing, zeroForOne, bar, V4_WALK_MAX_STEPS);
-        if (held >= vOut) return d;
-        d = mulDiv(d, held, vOut);
-        return d == 0 ? 1 : d;
+        (, uint256 held, , , , , uint256 fun) = _v4Walk(manager, poolId, type(uint256).max, 0, tickSpacing, zeroForOne, bar, V4_WALK_MAX_STEPS);
+        mass = v4Mass(d, fun, vOut);
+        if (held >= vOut) return (d, mass);
+        share = mulDiv(d, held, vOut);
+        if (share == 0) share = 1;
+    }
+
+    /// @dev EQ-W, the equation alone: M = d * max(h, v) / v, with h and v capped at 2^128 - 1 like
+    ///      the funnel's figures; a book that declares nothing (v = 0) keeps `d`. Never under `d`.
+    ///      Two readers hand it `h`: the vote's walk (`v4HeldShare`, the walk's `fun`) and the
+    ///      weight's own (`v4HeldMass`); EQ-PREFIX makes them one figure.
+    function v4Mass(uint256 d, uint256 h, uint256 v) internal pure returns (uint256) {
+        if (v > type(uint128).max) v = type(uint128).max;
+        if (h > type(uint128).max) h = type(uint128).max;
+        return v == 0 || h <= v ? d : mulDiv(d, h, v);
+    }
+
+    /// @notice THE MASS OF A SINGLETON BOOK IN THE SPLIT (EQ-W): the weight of a row is the mass the
+    ///         funnel judged it on (`Solver._dropDust`), max(declared, held), so a book the funnel
+    ///         seats for what it holds next to a thin tick is fed for it (4660; red since the
+    ///         weights became the depths, 6a5b546). With v the declared tokenOut side and h what
+    ///         the book holds over FUNNEL_STRETCHES, both raw and capped at 2^128 - 1 like the
+    ///         funnel's figures, and `d` the declared side in 18 decimals (`outSide18`):
+    ///             M = d * max(h, v) / v
+    ///         Up to 18 decimals d = v * 10^k, so M is the funnel's own figure to the wei. A book
+    ///         that declares nothing (v = 0) keeps `d`: the funnel does not walk it either. The
+    ///         mass is the row's own (I-W): no other row enters it. It never lowers `d` (S2).
+    /// @dev    Internal: it compiles into its one caller, `BlazePhoenixMath._heldMass`, as
+    ///         `v4HeldShare` does. The walk is `v4Held`'s, argument for argument.
+    function v4HeldMass(address manager, bytes32 poolId, int24 tickSpacing, bool zeroForOne, uint256 d)
+        internal view returns (uint256)
+    {
+        (uint160 sp, uint128 liq, , , ) = v4SqrtAndLiq(manager, poolId);
+        if (sp == 0) return d;
+        uint256 v = mulDiv(liq, zeroForOne ? sp : Q96, zeroForOne ? Q96 : sp);
+        (, uint256 h, , , , , ) = _v4Walk(manager, poolId, type(uint256).max, 0, tickSpacing, zeroForOne, type(uint256).max, FUNNEL_STRETCHES);
+        return v4Mass(d, h, v);
     }
 
     /// @dev The most a quote of `out`, with `rem` still unspent at `sp`, can pay. The ceiling
@@ -2699,13 +3121,13 @@ library BlazePhoenixCore {
     function _v4Walk(
         address src, bytes32 poolId, uint256 amountIn, uint24 fee, int24 tickSpacing, bool zeroForOne,
         uint256 bar, uint256 n
-    ) private view returns (uint256 lo, uint256 out, uint256 hi) {
-        if (amountIn == 0 || fee >= 1_000_000 || tickSpacing <= 0 || src == address(0)) return (0, 0, 0);
+    ) private view returns (uint256 lo, uint256 out, uint256 hi, uint256 spent, uint160 sStop, uint256 cp, uint256 fun) {
+        if (amountIn == 0 || fee >= 1_000_000 || tickSpacing <= 0 || src == address(0)) return (0, 0, 0, 0, 0, 0, 0);
         // `src` is the V4 singleton (state read through extsload), or, with a zero poolId, a
         // V3-shaped pool walked through its own getters (slot0, liquidity, tickBitmap, ticks).
         uint256 base = poolId == bytes32(0) ? 0 : uint256(keccak256(abi.encode(poolId, uint256(6))));
         uint160 sp = uint160(_book(src, base, 0, 0));
-        if (sp == 0) return (0, 0, 0);
+        if (sp == 0) return (0, 0, 0, 0, 0, 0, 0);
         int24 tick = int24(uint24(_book(src, base, 1, 0)));
         uint128 liq = uint128(_book(src, base, 2, 0));
         uint256 rem = amountIn;
@@ -2718,6 +3140,9 @@ library BlazePhoenixCore {
             if (zeroForOne ? target > sp : target < sp) break;
             (, uint256 used, uint256 o) = _v4Step(sp, target, liq, rem, fee, zeroForOne);
             out += o;
+            // EQ-PREFIX: what the walk held when its FUNNEL_STRETCHES-th stretch closed (or when it
+            // left sooner) is the shorter walk's `out`, at any bar and any `n`: one walk, both figures.
+            if (i < FUNNEL_STRETCHES) fun = out;
             rem -= used;
             // A step that stops short of its target spends everything left, so an empty
             // remainder is the only exit: the price reached the target whenever input remains.
@@ -2738,9 +3163,11 @@ library BlazePhoenixCore {
             // carry the quote above `bar` (see `_v4Ceil`).
             if (i == n - 1) {
                 lo = out;
-                if (bar == type(uint256).max) return (lo, out, out > type(uint128).max ? out : type(uint128).max);
-                hi = _v4Ceil(out, rem, fee, target, zeroForOne);
-                if (hi <= bar) return (lo, out, hi);
+                if (bar == type(uint256).max) return (lo, out, out > type(uint128).max ? out : type(uint128).max, amountIn - rem, target, 0, fun);
+                // `cp`: the ceiling at the promise's end, the one figure the walk compares
+                // with `bar` (`atBar`). Never zero here: input is left and the fee is under 100%.
+                hi = cp = _v4Ceil(out, rem, fee, target, zeroForOne);
+                if (hi <= bar) return (lo, out, hi, amountIn - rem, target, cp, fun);
             }
             tick = zeroForOne ? nt - 1 : nt;
             sp = target;
@@ -2751,6 +3178,8 @@ library BlazePhoenixCore {
         // input is still unspent, and the ranking figure is only a lower bound under `hi`.
         if (i < n) lo = out;
         hi = i == V4_WALK_DEEP_STEPS ? _v4Ceil(out, rem, fee, sp, zeroForOne) : out;
+        // Truncated (input left at the deep limit): what it spent and the price it stopped at.
+        if (i == V4_WALK_DEEP_STEPS) (spent, sStop) = (amountIn - rem, sp);
     }
 
     /// @notice Batch slot0 read for many V4 poolIds in ONE staticcall via the
@@ -3119,11 +3548,13 @@ library BlazePhoenixCore {
             (uint160 sp, uint24 dynFee, bool dyn) = v3StateAndDynFee(leg.pool);
             uint128 lq = getLiquidity(leg.pool);
             if (legAmt != 0 && sp != 0 && lq != 0) {
-                q = outV3(legAmt, sp, lq, quoteV3Fee(leg.pool, 0, dynFee, dyn), leg.zeroForOne, 0);
+                // U1: fee() is asked once here and travels to the walk (Algebra: not asked here).
+                uint256 fr = dyn ? V3_FEE_UNREAD : getV3Fee(leg.pool);
+                q = outV3(legAmt, sp, lq, quoteV3FeeOf(dyn ? 0 : uint24(fr), 0, dynFee, dyn), leg.zeroForOne, 0);
                 imp = q == 0 ? DEFAULT_IMPACT_BPS : impactV3FromOut(q, legAmt, sp, leg.zeroForOne);
                 // DEX-01: the quote is what the promise is (`v3PaysOnBudget`, on a leg's whole
                 // V3_PAY_READS); the impact stays the single-range one the Solver's floor reads.
-                (q, ) = v3PaysOnBudget(leg.pool, legAmt, leg.zeroForOne, q, V3_PAY_READS);
+                (q, ) = _v3Pays(leg.pool, legAmt, leg.zeroForOne, q, V3_PAY_READS, fr);
             }
         }
     }

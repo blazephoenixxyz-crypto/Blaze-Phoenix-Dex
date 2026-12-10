@@ -893,6 +893,46 @@ with 100× the honest liquidity, stacked on the same pool, takes the book's held
 band; dropping the held-share scaling (`Core:2607`) turns the band test red. Allocation
 numbers drawn from these ledgers are the owner's to set.
 
+## 4r. A fix that costs gas, and the gate that says so (EQ-W)
+
+The gas gate for a change to the solve is U5: on the whole bench, the new gas is at most the
+reference's and the answer is equal to the wei. The split-weight fix (EQ-W: the weight of a
+seated row is the mass the funnel judged it on, `BlazePhoenixMath._weights` through
+`BlazePhoenixCore.v4HeldMass`) does not pass it, and is in the tree as a recorded exception.
+
+Measured per solve on the plan-with-books bench (mock, 352 cases; the cells kept are those with
+the same output, the same legs and at least one book leg, so the difference is the cost of the
+weight and not of a different plan):
+
+| books in the plan | cells | median | least | most |
+|---|---|---|---|---|
+| 1 or 2 | 61 | +22,899 | +20,032 | not recorded |
+| 3 to 7 | 44 | +45,265 | −262,460 | +151,077 |
+
+A book that does not reach the split pays nothing. The spread of the second row is the plan
+taking another internal path, not the weight alone.
+
+Why it stays: before the fix a singleton book was weighed on its declared depth alone while the
+funnel had seated it on what it holds, so a row the funnel kept was not fed the share it was
+kept for. The weight is now the larger of the two, the mass the funnel judged
+(`test/WeightIsTheFunnelMass.t.sol`, `test/FunnelReadsTheBookBeforeDropping.t.sol`; mutants
+[eqw-1], [eqw-2]).
+The order here is fixed: the right answer first, then its price. A gate that only a wrong
+answer passes is not passed by keeping the wrong answer.
+
+The cheaper form was tried and measured, with its limit written before the run: carry one bit
+from the vote's walk and skip the weight's walk wherever the bit proves the mass is the declared
+depth. Limit: median at most +4,000 on the 61 cells. Measured: +21,533, the answer equal to the
+fix's in all 352 cases. Of the 61 cells, 29 lost the walk (a median of +406 over the reference)
+and 32 kept it: each of the 32 holds a book whose mass is the walk's own figure, where a proof
+that the figure is unchanged has nothing to prove. The form was reverted and is not in the tree.
+
+What the bench also pins, independent of the weight: a plan with books never pays less than its
+twin without them (`test/EqwPlanMonotone.t.sol`; mutant [rev-gate] turns it red).
+
+Limits of this section: one bench, mock venues, one hop, V2 beside singleton books. The figures
+were not re-measured on a fork.
+
 ## 5. What none of this establishes
 
 Three limits, stated plainly because a document that omits them is not an assurance case.

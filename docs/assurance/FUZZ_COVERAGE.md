@@ -9,7 +9,7 @@ Credit: the fuzzed body contains `.name(` (library: `name(`); an invariant credi
 in its file, since its handlers live there. Credit is per name, so it errs toward coverage:
 a GAP row is a gap of this measure, an FUZZED row is not proof of depth.
 
-Totals: 206 functions, 217 fuzzed tests (50 invariants); 113 GAP, 19 INV_ONLY.
+Totals: 231 functions, 319 fuzzed tests (54 invariants); 77 GAP, 24 INV_ONLY.
 
 | unit | function | visibility | view | fuzz | inv | status |
 |---|---|---|---|---|---|---|
@@ -20,10 +20,10 @@ Totals: 206 functions, 217 fuzzed tests (50 invariants); 113 GAP, 19 INV_ONLY.
 | BlazePhoenixCore | `feeCalendar` | internal (lib) | y | 0 | 0 | GAP |
 | BlazePhoenixCore | `paysOnInput` | internal (lib) | y | 0 | 0 | GAP |
 | BlazePhoenixCore | `netOfInputFees` | internal (lib) | y | 0 | 0 | GAP |
-| BlazePhoenixCore | `mulDiv` | internal (lib) | y | 9 | 8 | FUZZED |
-| BlazePhoenixCore | `mulDivUp` | internal (lib) | y | 1 | 9 | FUZZED |
+| BlazePhoenixCore | `mulDiv` | internal (lib) | y | 11 | 8 | FUZZED |
+| BlazePhoenixCore | `mulDivUp` | internal (lib) | y | 6 | 9 | FUZZED |
 | BlazePhoenixCore | `ilog10` | internal (lib) | y | 1 | 0 | FUZZED |
-| BlazePhoenixCore | `deriveAddress` | public (lib) | y | 0 | 0 | GAP |
+| BlazePhoenixCore | `deriveAddress` | public (lib) | y | 1 | 0 | FUZZED |
 | BlazePhoenixCore | `create2Address` | internal (lib) | y | 0 | 0 | GAP |
 | BlazePhoenixCore | `v3Salt` | internal (lib) | y | 0 | 0 | GAP |
 | BlazePhoenixCore | `algebraSalt` | internal (lib) | y | 1 | 0 | FUZZED |
@@ -32,17 +32,17 @@ Totals: 206 functions, 217 fuzzed tests (50 invariants); 113 GAP, 19 INV_ONLY.
 | BlazePhoenixCore | `answersStable` | internal (lib) | y | 0 | 0 | GAP |
 | BlazePhoenixCore | `solidlyStable` | internal (lib) | y | 0 | 0 | GAP |
 | BlazePhoenixCore | `gateWrapperLive` | public (lib) | y | 0 | 0 | GAP |
-| BlazePhoenixCore | `computeV4PoolId` | internal (lib) | y | 4 | 6 | FUZZED |
+| BlazePhoenixCore | `computeV4PoolId` | internal (lib) | y | 4 | 7 | FUZZED |
 | BlazePhoenixCore | `hasCode` | internal (lib) | y | 0 | 0 | GAP |
-| BlazePhoenixCore | `sortTokens` | internal (lib) | y | 2 | 5 | FUZZED |
+| BlazePhoenixCore | `sortTokens` | internal (lib) | y | 2 | 6 | FUZZED |
 | BlazePhoenixCore | `pairKey` | internal (lib) | y | 1 | 0 | FUZZED |
 | BlazePhoenixCore | `safeTransfer` | internal (lib) | n | 0 | 0 | GAP |
 | BlazePhoenixCore | `tryTransfer` | internal (lib) | n | 0 | 0 | GAP |
 | BlazePhoenixCore | `safeTransferFrom` | internal (lib) | n | 0 | 0 | GAP |
 | BlazePhoenixCore | `safeApprove` | internal (lib) | n | 0 | 0 | GAP |
 | BlazePhoenixCore | `forceApprove` | internal (lib) | n | 0 | 0 | GAP |
-| BlazePhoenixCore | `balanceOf` | internal (lib) | y | 3 | 26 | FUZZED |
-| BlazePhoenixCore | `getReserves` | internal (lib) | y | 0 | 20 | INV_ONLY |
+| BlazePhoenixCore | `balanceOf` | internal (lib) | y | 15 | 27 | FUZZED |
+| BlazePhoenixCore | `getReserves` | internal (lib) | y | 0 | 22 | INV_ONLY |
 | BlazePhoenixCore | `decimalsOf` | internal (lib) | y | 0 | 0 | GAP |
 | BlazePhoenixCore | `getLiquidity` | internal (lib) | y | 0 | 0 | GAP |
 | BlazePhoenixCore | `getV3Fee` | internal (lib) | y | 0 | 0 | GAP |
@@ -53,12 +53,12 @@ Totals: 206 functions, 217 fuzzed tests (50 invariants); 113 GAP, 19 INV_ONLY.
 | BlazePhoenixCore | `outSide18` | internal (lib) | y | 1 | 0 | FUZZED |
 | BlazePhoenixCore | `depthFromL` | internal (lib) | y | 1 | 0 | FUZZED |
 | BlazePhoenixCore | `v3StateAndDynFee` | internal (lib) | y | 0 | 0 | GAP |
-| BlazePhoenixCore | `effV2Fee` | internal (lib) | y | 3 | 0 | FUZZED |
+| BlazePhoenixCore | `effV2Fee` | internal (lib) | y | 4 | 0 | FUZZED |
 | BlazePhoenixCore | `quoteV3Fee` | internal (lib) | y | 2 | 0 | FUZZED |
 | BlazePhoenixCore | `token0Of` | internal (lib) | y | 0 | 0 | GAP |
 | BlazePhoenixCore | `token1Of` | internal (lib) | y | 0 | 0 | GAP |
-| BlazePhoenixCore | `outV2` | internal (lib) | y | 9 | 20 | FUZZED |
-| BlazePhoenixCore | `outV3` | internal (lib) | y | 10 | 1 | FUZZED |
+| BlazePhoenixCore | `outV2` | internal (lib) | y | 10 | 20 | FUZZED |
+| BlazePhoenixCore | `outV3` | internal (lib) | y | 11 | 1 | FUZZED |
 | BlazePhoenixCore | `solidlyGetAmountOut` | internal (lib) | y | 0 | 0 | GAP |
 | BlazePhoenixCore | `solidlyAskOut` | public (lib) | y | 0 | 0 | GAP |
 | BlazePhoenixCore | `outSolidly` | internal (lib) | y | 8 | 0 | FUZZED |
@@ -67,15 +67,17 @@ Totals: 206 functions, 217 fuzzed tests (50 invariants); 113 GAP, 19 INV_ONLY.
 | BlazePhoenixCore | `solidlyCurveOut` | internal (lib) | y | 0 | 0 | GAP |
 | BlazePhoenixCore | `outSolidlyStable` | internal (lib) | y | 1 | 0 | FUZZED |
 | BlazePhoenixCore | `readDynamicFee` | internal (lib) | y | 0 | 0 | GAP |
-| BlazePhoenixCore | `universalQuoteRank` | public (lib) | y | 1 | 0 | FUZZED |
+| BlazePhoenixCore | `universalQuoteRank` | public (lib) | y | 2 | 0 | FUZZED |
 | BlazePhoenixCore | `universalProbe` | public (lib) | y | 3 | 0 | FUZZED |
 | BlazePhoenixCore | `v4SqrtAndLiq` | public (lib) | y | 0 | 0 | GAP |
 | BlazePhoenixCore | `effV4Fee` | internal (lib) | y | 1 | 0 | FUZZED |
 | BlazePhoenixCore | `v4LegOut` | public (lib) | y | 2 | 0 | FUZZED |
-| BlazePhoenixCore | `sqrtPriceAtTick` | internal (lib) | y | 4 | 0 | FUZZED |
-| BlazePhoenixCore | `v4WalkOut` | public (lib) | y | 2 | 0 | FUZZED |
-| BlazePhoenixCore | `v3PaysOnBudget` | public (lib) | y | 0 | 0 | GAP |
-| BlazePhoenixCore | `v4WalkRank` | public (lib) | y | 2 | 0 | FUZZED |
+| BlazePhoenixCore | `sqrtPriceAtTick` | internal (lib) | y | 5 | 0 | FUZZED |
+| BlazePhoenixCore | `_v4Step` | internal (lib) | y | 0 | 0 | GAP |
+| BlazePhoenixCore | `v4WalkOut` | public (lib) | y | 3 | 0 | FUZZED |
+| BlazePhoenixCore | `v3PaysOnBudget` | public (lib) | y | 1 | 0 | FUZZED |
+| BlazePhoenixCore | `v4WalkRank` | public (lib) | y | 3 | 0 | FUZZED |
+| BlazePhoenixCore | `v4Held` | public (lib) | y | 0 | 0 | GAP |
 | BlazePhoenixCore | `v4HeldShare` | internal (lib) | y | 0 | 0 | GAP |
 | BlazePhoenixCore | `v4Slot0Batch` | internal (lib) | y | 0 | 0 | GAP |
 | BlazePhoenixCore | `encodeSlot` | internal (lib) | y | 6 | 0 | FUZZED |
@@ -106,9 +108,11 @@ Totals: 206 functions, 217 fuzzed tests (50 invariants); 113 GAP, 19 INV_ONLY.
 | BlazePhoenixCore | `stampTs` | internal (lib) | y | 0 | 0 | GAP |
 | BlazePhoenixCore | `tickSlot` | internal (lib) | y | 3 | 0 | FUZZED |
 | BlazePhoenixCore | `legShaveBps` | internal (lib) | y | 5 | 0 | FUZZED |
-| BlazePhoenixCore | `ironFloorBpsShv` | internal (lib) | y | 1 | 0 | FUZZED |
+| BlazePhoenixCore | `ironFloorBpsShv` | internal (lib) | y | 2 | 0 | FUZZED |
+| BlazePhoenixCore | `wImp` | internal (lib) | y | 0 | 0 | GAP |
+| BlazePhoenixCore | `routeFloorBps` | internal (lib) | y | 0 | 0 | GAP |
 | BlazePhoenixCore | `ironFloorBps` | internal (lib) | y | 1 | 0 | FUZZED |
-| BlazePhoenixCore | `impactV2Bps` | internal (lib) | y | 1 | 0 | FUZZED |
+| BlazePhoenixCore | `impactV2Bps` | internal (lib) | y | 2 | 0 | FUZZED |
 | BlazePhoenixCore | `hookAltersDeltas` | internal (lib) | y | 0 | 0 | GAP |
 | BlazePhoenixCore | `hookRunsInSwap` | internal (lib) | y | 0 | 0 | GAP |
 | BlazePhoenixCore | `impactV3FromOut` | internal (lib) | y | 1 | 0 | FUZZED |
@@ -118,62 +122,64 @@ Totals: 206 functions, 217 fuzzed tests (50 invariants); 113 GAP, 19 INV_ONLY.
 | BlazePhoenixCore | `_gateVital` | internal (lib) | y | 0 | 0 | GAP |
 | BlazePhoenixCore | `gatedOf` | internal (lib) | y | 0 | 0 | GAP |
 | BlazePhoenixCore | `discoverWithGate` | public (lib) | y | 0 | 0 | GAP |
-| BlazePhoenixGate | `setAdmin` | external | n | 1 | 7 | FUZZED |
-| BlazePhoenixGate | `renounceControl` | external | n | 4 | 1 | FUZZED |
-| BlazePhoenixGate | `codeIsClean` | public | y | 0 | 0 | GAP |
-| BlazePhoenixGate | `proposeAdapter` | external | n | 0 | 0 | GAP |
-| BlazePhoenixGate | `acceptAdapter` | external | n | 0 | 0 | GAP |
-| BlazePhoenixGate | `clearAdapter` | external | n | 0 | 0 | GAP |
-| BlazePhoenixGate | `liveAdapter` | public | y | 0 | 0 | GAP |
-| BlazePhoenixGate | `create` | external | n | 0 | 0 | GAP |
-| BlazePhoenixGate | `params` | external | y | 0 | 0 | GAP |
-| BlazePhoenixGate | `vitalOf` | external | y | 0 | 0 | GAP |
-| BlazePhoenixGate | `wrappersOf` | external | y | 0 | 0 | GAP |
-| BlazePhoenixGate | `wrapperAddress` | external | y | 0 | 0 | GAP |
-| BlazePhoenixGateWrapper | `swap` | external | n | 0 | 0 | GAP |
-| BlazePhoenixGateWrapper | `quote` | external | y | 0 | 0 | GAP |
-| BlazePhoenixGateWrapper | `quoteCall` | external | n | 0 | 0 | GAP |
-| BlazePhoenixHub | `initialize` | external | n | 5 | 34 | FUZZED |
-| BlazePhoenixHub | `renounceControl` | external | n | 4 | 1 | FUZZED |
-| BlazePhoenixHub | `setRoles` | external | n | 0 | 11 | INV_ONLY |
+| BlazePhoenixGate | `setAdmin` | external | n | 1 | 9 | FUZZED |
+| BlazePhoenixGate | `renounceControl` | external | n | 6 | 1 | FUZZED |
+| BlazePhoenixGate | `codeIsClean` | public | y | 1 | 0 | FUZZED |
+| BlazePhoenixGate | `proposeAdapter` | external | n | 3 | 0 | FUZZED |
+| BlazePhoenixGate | `acceptAdapter` | external | n | 1 | 0 | FUZZED |
+| BlazePhoenixGate | `clearAdapter` | external | n | 4 | 0 | FUZZED |
+| BlazePhoenixGate | `liveAdapter` | public | y | 4 | 1 | FUZZED |
+| BlazePhoenixGate | `create` | external | n | 6 | 0 | FUZZED |
+| BlazePhoenixGate | `params` | external | y | 1 | 0 | FUZZED |
+| BlazePhoenixGate | `vitalOf` | external | y | 3 | 0 | FUZZED |
+| BlazePhoenixGate | `wrappersOf` | external | y | 1 | 0 | FUZZED |
+| BlazePhoenixGate | `wrapperAddress` | external | y | 1 | 0 | FUZZED |
+| BlazePhoenixGateWrapper | `swap` | external | n | 5 | 0 | FUZZED |
+| BlazePhoenixGateWrapper | `quote` | external | y | 8 | 0 | FUZZED |
+| BlazePhoenixGateWrapper | `quoteCall` | external | n | 4 | 0 | FUZZED |
+| BlazePhoenixHub | `initialize` | external | n | 5 | 37 | FUZZED |
+| BlazePhoenixHub | `renounceControl` | external | n | 6 | 1 | FUZZED |
+| BlazePhoenixHub | `setRoles` | external | n | 0 | 13 | INV_ONLY |
 | BlazePhoenixHub | `setOperator` | external | n | 0 | 0 | GAP |
-| BlazePhoenixHub | `setPaused` | external | n | 0 | 7 | INV_ONLY |
+| BlazePhoenixHub | `setPaused` | external | n | 0 | 8 | INV_ONLY |
 | BlazePhoenixHub | `setV4Manager` | external | n | 0 | 0 | GAP |
 | BlazePhoenixHub | `allowHook` | external | n | 1 | 0 | FUZZED |
 | BlazePhoenixHub | `hookPaused` | public | y | 0 | 1 | INV_ONLY |
 | BlazePhoenixHub | `isHookLive` | public | y | 0 | 1 | INV_ONLY |
-| BlazePhoenixHub | `addBridge` | external | n | 6 | 14 | FUZZED |
+| BlazePhoenixHub | `addBridge` | external | n | 7 | 15 | FUZZED |
 | BlazePhoenixHub | `removeBridge` | external | n | 0 | 0 | GAP |
-| BlazePhoenixHub | `bridge` | external | y | 0 | 0 | GAP |
-| BlazePhoenixHub | `bridgeCount` | external | y | 0 | 0 | GAP |
-| BlazePhoenixHub | `isBridgeToken` | external | y | 0 | 8 | INV_ONLY |
-| BlazePhoenixHub | `isRoutableBridge` | external | y | 0 | 0 | GAP |
-| BlazePhoenixHub | `addFactory` | external | n | 2 | 9 | FUZZED |
+| BlazePhoenixHub | `bridge` | external | y | 0 | 1 | INV_ONLY |
+| BlazePhoenixHub | `bridgeCount` | external | y | 0 | 1 | INV_ONLY |
+| BlazePhoenixHub | `isBridgeToken` | external | y | 0 | 9 | INV_ONLY |
+| BlazePhoenixHub | `isRoutableBridge` | external | y | 0 | 1 | INV_ONLY |
+| BlazePhoenixHub | `addFactory` | external | n | 2 | 10 | FUZZED |
 | BlazePhoenixHub | `factoryCount` | external | y | 2 | 0 | FUZZED |
 | BlazePhoenixHub | `factoryCodehashOf` | external | y | 0 | 0 | GAP |
-| BlazePhoenixHub | `addV4` | external | n | 0 | 1 | INV_ONLY |
+| BlazePhoenixHub | `addV4` | external | n | 0 | 2 | INV_ONLY |
 | BlazePhoenixHub | `claimV4` | external | n | 0 | 0 | GAP |
 | BlazePhoenixHub | `discoverFor` | public | y | 0 | 8 | INV_ONLY |
 | BlazePhoenixHub | `getActivePools` | external | y | 0 | 9 | INV_ONLY |
 | BlazePhoenixHub | `getPsi` | external | y | 1 | 0 | FUZZED |
 | BlazePhoenixHub | `psisOf` | external | y | 0 | 0 | GAP |
-| BlazePhoenixHub | `getSlot` | external | y | 0 | 5 | INV_ONLY |
+| BlazePhoenixHub | `getSlot` | external | y | 0 | 6 | INV_ONLY |
 | BlazePhoenixHub | `getPool` | external | y | 0 | 5 | INV_ONLY |
 | BlazePhoenixHub | `v4PoolManager` | external | y | 0 | 0 | GAP |
-| BlazePhoenixHub | `weth` | public | y | 0 | 1 | INV_ONLY |
+| BlazePhoenixHub | `weth` | public | y | 0 | 2 | INV_ONLY |
 | BlazePhoenixHub | `v4EntryCount` | external | y | 0 | 0 | GAP |
 | BlazePhoenixHub | `v4CodeOf` | external | y | 0 | 0 | GAP |
-| BlazePhoenixHub | `keyOf` | public | y | 2 | 5 | FUZZED |
+| BlazePhoenixHub | `keyOf` | public | y | 2 | 7 | FUZZED |
 | BlazePhoenixHub | `recordSwap` | external | n | 0 | 3 | INV_ONLY |
 | BlazePhoenixHub | `seedPool` | external | n | 1 | 5 | FUZZED |
 | BlazePhoenixMath | `select` | public (lib) | y | 0 | 0 | GAP |
 | BlazePhoenixMath | `seatOf` | internal (lib) | y | 0 | 0 | GAP |
+| BlazePhoenixMath | `_inBand` | internal (lib) | y | 2 | 0 | FUZZED |
+| BlazePhoenixMath | `_keep` | internal (lib) | y | 1 | 0 | FUZZED |
 | BlazePhoenixQuoter | `previewPlan` | external | y | 2 | 0 | FUZZED |
 | BlazePhoenixQuoter | `previewPlanWithMinOut` | external | y | 1 | 4 | FUZZED |
 | BlazePhoenixQuoter | `previewAndEncode` | external | n | 2 | 0 | FUZZED |
 | BlazePhoenixQuoter | `previewAndEncodeWithMinOut` | external | n | 2 | 4 | FUZZED |
 | BlazePhoenixQuoter | `previewRoute` | external | y | 1 | 0 | FUZZED |
-| BlazePhoenixQuoter | `batchQuote` | external | y | 0 | 0 | GAP |
+| BlazePhoenixQuoter | `batchQuote` | external | y | 1 | 0 | FUZZED |
 | BlazePhoenixQuoter | `dryQuoteCall` | external | n | 0 | 0 | GAP |
 | BlazePhoenixQuoter | `unlockCallback` | external | n | 0 | 0 | GAP |
 | BlazePhoenixQuoter | `previewPlanExact` | external | n | 4 | 5 | FUZZED |
@@ -183,39 +189,58 @@ Totals: 206 functions, 217 fuzzed tests (50 invariants); 113 GAP, 19 INV_ONLY.
 | BlazePhoenixQuoter | `bridgeAt` | external | y | 0 | 0 | GAP |
 | BlazePhoenixQuoter | `bridgesCount` | external | y | 0 | 0 | GAP |
 | BlazePhoenixQuoter | `isBridge` | external | y | 0 | 0 | GAP |
-| BlazePhoenixRouter | `setAdmin` | external | n | 1 | 7 | FUZZED |
-| BlazePhoenixRouter | `setTreasuries` | external | n | 0 | 6 | INV_ONLY |
-| BlazePhoenixRouter | `moveTreasury` | external | n | 0 | 0 | GAP |
-| BlazePhoenixRouter | `claimFee` | external | n | 0 | 0 | GAP |
-| BlazePhoenixRouter | `setPermit2` | external | n | 0 | 1 | INV_ONLY |
-| BlazePhoenixRouter | `setWeth` | external | n | 1 | 1 | FUZZED |
-| BlazePhoenixRouter | `setPaused` | external | n | 0 | 7 | INV_ONLY |
-| BlazePhoenixRouter | `renounceControl` | external | n | 4 | 1 | FUZZED |
-| BlazePhoenixRouter | `queueRescue` | external | n | 0 | 0 | GAP |
+| BlazePhoenixRouter | `setAdmin` | external | n | 1 | 9 | FUZZED |
+| BlazePhoenixRouter | `setTreasuries` | external | n | 0 | 7 | INV_ONLY |
+| BlazePhoenixRouter | `moveTreasury` | external | n | 0 | 1 | INV_ONLY |
+| BlazePhoenixRouter | `claimFee` | external | n | 0 | 1 | INV_ONLY |
+| BlazePhoenixRouter | `setPermit2` | external | n | 0 | 2 | INV_ONLY |
+| BlazePhoenixRouter | `setWeth` | external | n | 1 | 2 | FUZZED |
+| BlazePhoenixRouter | `setPaused` | external | n | 0 | 8 | INV_ONLY |
+| BlazePhoenixRouter | `renounceControl` | external | n | 6 | 1 | FUZZED |
+| BlazePhoenixRouter | `queueRescue` | external | n | 0 | 1 | INV_ONLY |
 | BlazePhoenixRouter | `cancelRescue` | external | n | 0 | 0 | GAP |
 | BlazePhoenixRouter | `executeRescue` | external | n | 0 | 0 | GAP |
-| BlazePhoenixRouter | `swapExactIn` | external | n | 14 | 29 | FUZZED |
-| BlazePhoenixRouter | `swapExactInWithPermit2` | external | n | 0 | 1 | INV_ONLY |
-| BlazePhoenixRouter | `swapExactInNative` | external | n | 0 | 1 | INV_ONLY |
-| BlazePhoenixRouter | `swapBestExactIn` | external | n | 1 | 6 | FUZZED |
+| BlazePhoenixRouter | `swapExactIn` | external | n | 14 | 30 | FUZZED |
+| BlazePhoenixRouter | `swapExactInWithPermit2` | external | n | 1 | 2 | FUZZED |
+| BlazePhoenixRouter | `swapExactInNative` | external | n | 0 | 2 | INV_ONLY |
+| BlazePhoenixRouter | `swapBestExactIn` | external | n | 1 | 7 | FUZZED |
 | BlazePhoenixRouter | `selfExecutePrePulled` | external | n | 0 | 0 | GAP |
 | BlazePhoenixRouter | `unlockCallback` | external | n | 0 | 0 | GAP |
-| BlazePhoenixSolver | `findBestRoutePlan` | external | y | 2 | 5 | FUZZED |
-| BlazePhoenixAdapterBalancerV2 | `resolve` | external | y | 0 | 0 | GAP |
-| BlazePhoenixAdapterBalancerV2 | `exec` | external | n | 0 | 0 | GAP |
-| BlazePhoenixAdapterBalancerV2 | `quote` | external | y | 0 | 0 | GAP |
-| BlazePhoenixAdapterBalancerV2 | `quoteCall` | external | n | 0 | 0 | GAP |
-| BlazePhoenixAdapterBalancerV3 | `resolve` | external | y | 0 | 0 | GAP |
-| BlazePhoenixAdapterBalancerV3 | `exec` | external | n | 0 | 0 | GAP |
-| BlazePhoenixAdapterBalancerV3 | `onUnlock` | external | n | 0 | 0 | GAP |
-| BlazePhoenixAdapterBalancerV3 | `quote` | external | y | 0 | 0 | GAP |
-| BlazePhoenixAdapterBalancerV3 | `quoteCall` | external | n | 0 | 0 | GAP |
-| BlazePhoenixAdapterBalancerV3 | `onQuote` | external | n | 0 | 0 | GAP |
-| BlazePhoenixAdapterCurveCryptoNG | `resolve` | external | y | 0 | 0 | GAP |
-| BlazePhoenixAdapterCurveCryptoNG | `exec` | external | n | 0 | 0 | GAP |
-| BlazePhoenixAdapterCurveCryptoNG | `quote` | external | y | 0 | 0 | GAP |
-| BlazePhoenixAdapterCurveCryptoNG | `quoteCall` | external | y | 0 | 0 | GAP |
-| BlazePhoenixAdapterCurveNG | `resolve` | external | y | 0 | 0 | GAP |
-| BlazePhoenixAdapterCurveNG | `exec` | external | n | 0 | 0 | GAP |
-| BlazePhoenixAdapterCurveNG | `quote` | external | y | 0 | 0 | GAP |
-| BlazePhoenixAdapterCurveNG | `quoteCall` | external | y | 0 | 0 | GAP |
+| BlazePhoenixSolver | `findBestRoutePlan` | external | y | 6 | 5 | FUZZED |
+| BlazePhoenixAdapterAlgebraIntegral | `resolve` | external | y | 3 | 0 | FUZZED |
+| BlazePhoenixAdapterAlgebraIntegral | `exec` | external | n | 1 | 0 | FUZZED |
+| BlazePhoenixAdapterAlgebraIntegral | `algebraSwapCallback` | external | n | 1 | 0 | FUZZED |
+| BlazePhoenixAdapterAlgebraIntegral | `quote` | external | y | 8 | 0 | FUZZED |
+| BlazePhoenixAdapterAlgebraIntegral | `quoteCall` | external | y | 4 | 0 | FUZZED |
+| BlazePhoenixAdapterBalancerV2 | `resolve` | external | y | 3 | 0 | FUZZED |
+| BlazePhoenixAdapterBalancerV2 | `exec` | external | n | 1 | 0 | FUZZED |
+| BlazePhoenixAdapterBalancerV2 | `quote` | external | y | 8 | 0 | FUZZED |
+| BlazePhoenixAdapterBalancerV2 | `quoteCall` | external | n | 4 | 0 | FUZZED |
+| BlazePhoenixAdapterBalancerV3 | `resolve` | external | y | 3 | 0 | FUZZED |
+| BlazePhoenixAdapterBalancerV3 | `exec` | external | n | 1 | 0 | FUZZED |
+| BlazePhoenixAdapterBalancerV3 | `onUnlock` | external | n | 1 | 0 | FUZZED |
+| BlazePhoenixAdapterBalancerV3 | `quote` | external | y | 8 | 0 | FUZZED |
+| BlazePhoenixAdapterBalancerV3 | `quoteCall` | external | n | 4 | 0 | FUZZED |
+| BlazePhoenixAdapterBalancerV3 | `onQuote` | external | n | 1 | 0 | FUZZED |
+| BlazePhoenixAdapterCurveCryptoNG | `resolve` | external | y | 3 | 0 | FUZZED |
+| BlazePhoenixAdapterCurveCryptoNG | `exec` | external | n | 1 | 0 | FUZZED |
+| BlazePhoenixAdapterCurveCryptoNG | `quote` | external | y | 8 | 0 | FUZZED |
+| BlazePhoenixAdapterCurveCryptoNG | `quoteCall` | external | y | 4 | 0 | FUZZED |
+| BlazePhoenixAdapterCurveNG | `resolve` | external | y | 3 | 0 | FUZZED |
+| BlazePhoenixAdapterCurveNG | `exec` | external | n | 1 | 0 | FUZZED |
+| BlazePhoenixAdapterCurveNG | `quote` | external | y | 8 | 0 | FUZZED |
+| BlazePhoenixAdapterCurveNG | `quoteCall` | external | y | 4 | 0 | FUZZED |
+| BlazePhoenixAdapterInfinityBin | `resolve` | external | y | 3 | 0 | FUZZED |
+| BlazePhoenixAdapterInfinityBin | `exec` | external | n | 1 | 0 | FUZZED |
+| BlazePhoenixAdapterInfinityBin | `lockAcquired` | external | n | 2 | 0 | FUZZED |
+| BlazePhoenixAdapterInfinityBin | `quote` | external | y | 8 | 0 | FUZZED |
+| BlazePhoenixAdapterInfinityBin | `quoteCall` | external | n | 4 | 0 | FUZZED |
+| BlazePhoenixAdapterInfinityCL | `resolve` | external | y | 3 | 0 | FUZZED |
+| BlazePhoenixAdapterInfinityCL | `exec` | external | n | 1 | 0 | FUZZED |
+| BlazePhoenixAdapterInfinityCL | `lockAcquired` | external | n | 2 | 0 | FUZZED |
+| BlazePhoenixAdapterInfinityCL | `quote` | external | y | 8 | 0 | FUZZED |
+| BlazePhoenixAdapterInfinityCL | `quoteCall` | external | n | 4 | 0 | FUZZED |
+| BlazePhoenixAdapterLB | `resolve` | external | y | 3 | 0 | FUZZED |
+| BlazePhoenixAdapterLB | `exec` | external | n | 1 | 0 | FUZZED |
+| BlazePhoenixAdapterLB | `quote` | external | y | 8 | 0 | FUZZED |
+| BlazePhoenixAdapterLB | `quoteCall` | external | y | 4 | 0 | FUZZED |

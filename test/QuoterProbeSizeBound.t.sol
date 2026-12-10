@@ -26,6 +26,7 @@ import {Test} from "forge-std/Test.sol";
 import {BlazePhoenixHub} from "../src/BlazePhoenixHub.sol";
 import {BlazePhoenixSolver} from "../src/BlazePhoenixSolver.sol";
 import {BlazePhoenixQuoter} from "../src/BlazePhoenixQuoter.sol";
+import {BlazePhoenixRouter} from "../src/BlazePhoenixRouter.sol";
 import {BlazePhoenixCore as BPC, Route, Hop, Leg} from "../src/BlazePhoenixCore.sol";
 import {MockERC20} from "./mocks/MockERC20.sol";
 
@@ -62,7 +63,15 @@ contract QuoterProbeSizeBoundTest is Test {
         hub.initialize(address(this), address(0xBEEF));
         BlazePhoenixSolver solver = new BlazePhoenixSolver(address(hub), address(0));
         quoter = new BlazePhoenixQuoter(address(hub), address(solver));
-        hub.setRoles(address(0x7001), address(solver), address(quoter));
+        // A LIVE ROUTER IS SEATED (edc0d49, measured by bisection on 2026-12-09). Since the preview
+        // doors ask `Hub.routerLive`, a Router address with no code reads as not live and zeroes
+        // the exact scalar before the probe is reached: every `out > 0` below was red on a seam
+        // this file does not test. With a real Router the only producer of a zero here is the
+        // probe, and the fixture says so itself.
+        BlazePhoenixRouter router = new BlazePhoenixRouter(
+            address(hub), address(solver), address(this), address(0xFEE1), address(0xFEE2));
+        hub.setRoles(address(router), address(solver), address(quoter));
+        assertTrue(hub.routerLive(), "fixture: the Router is seated and live");
         tA = new MockERC20("A", "A");
         tB = new MockERC20("B", "B");
         pool = new NegativeSizeTaxedPool(address(tA), address(tB));

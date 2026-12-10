@@ -116,9 +116,9 @@ contract SelectFunnelCutUnitTest is Test {
         assertEq(n, m, "premise: under the budget, nothing is cut");
         for (uint256 i; i < n; i++) {
             if (c[map[i]].pool == address(0x1001)) assertEq(psis[i], 0, "a book holding none of tokenOut keeps no weight");
-            else assertEq(psis[i], 10_000, "a book that can pay keeps its full weight");
+            else assertEq(psis[i], depths[map[i]], "a book that can pay keeps its full weight");
         }
-        assertEq(sumPsi, 20_000, "the split's total is the weight of the books that can pay");
+        assertEq(sumPsi, depths[0] + depths[2], "the split's total is the weight of the books that can pay");
     }
 
     /// Three rows of one weight and one rate, the lowest address arriving FIRST. The seat (the

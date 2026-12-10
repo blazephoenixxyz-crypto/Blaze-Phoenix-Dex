@@ -200,19 +200,64 @@ contract BlazePhoenixSolverTest is Test {
     //  Median filter excludes a stale-priced outlier
     // =========================================================================
 
+    /// History (2026-12-10): red from 09ef02e to 201742b ("outlier must be filtered out: 2 != 1").
+    /// An attested pair priced above the base is a measured row and stays whatever the base is
+    /// (`BlazePhoenixMath._measuredAbove`), so the outlier is now a pair the contract only models:
+    /// it states a stable curve by Camelot's name, and is quoted on x*y=k, a curve it does not pay
+    /// on. That statement has one reader (`BPC.statesStableCurve`), so reserves, rate, depth and
+    /// quote are the same numbers. The measured row is the twin below.
+    /// Mutant MV-6a (the pair's curve is not read): the outlier stays, 2 legs.
     function test_MedianFilter_ExcludesOutlierPool() public {
         // Honest deep pool at the true rate (1.6), most of the measured depth -> its
         // row is the depth-weighted median (the band base). Outlier pool quotes a wildly different
         // rate (10x) from thin reserves.
         MockV2Pair honest  = _seedV2(address(tokenA), address(tokenB), 100_000e18, 160_000e18);
         MockV2Pair outlier = _seedV2(address(tokenA), address(tokenB), 100e18,     1_000e18);
+        vm.mockCall(address(outlier), abi.encodeWithSelector(0x9e548b7f), abi.encode(uint256(1)));
 
         uint256 amountIn = 1_000e18;
         RoutePlan memory plan = solver.findBestRoutePlan(address(tokenA), address(tokenB), amountIn);
 
         assertEq(plan.best.hops[0].legs.length, 1, "outlier must be filtered out");
         assertEq(plan.best.hops[0].legs[0].pool, address(honest));
-        outlier; // silence unused warning if optimized away
+    }
+
+    /// The measured twin: the same two pairs, and the thin one states no other curve. Its quote
+    /// is the formula the pair pays on, so it stays above the base and the split's gate prices
+    /// both at the whole order. The order is promised more than the honest pair alone pays it,
+    /// and each leg exactly what its pair's reserves give for its share.
+    /// Mutant MV-1 (the union with the measured rows is gone): 1 leg, the honest pair alone.
+    function test_MedianFilter_AMeasuredPairAboveTheBaseStaysAndPaysMore() public {
+        MockV2Pair honest = _seedV2(address(tokenA), address(tokenB), 100_000e18, 160_000e18);
+        MockV2Pair thin   = _seedV2(address(tokenA), address(tokenB), 100e18,     1_000e18);
+
+        uint256 amountIn = 1_000e18;
+        RoutePlan memory plan = solver.findBestRoutePlan(address(tokenA), address(tokenB), amountIn);
+        Leg[] memory legs = plan.best.hops[0].legs;
+
+        assertEq(legs.length, 2, "a measured pair above the base was dropped");
+        uint256 paid;
+        uint256 spent;
+        for (uint256 i; i < 2; ++i) {
+            bool isThin = legs[i].pool == address(thin);
+            assertTrue(isThin || legs[i].pool == address(honest), "a leg on neither pair");
+            uint256 pays = isThin
+                ? _cpOut(legs[i].amountIn, 100e18, 1_000e18)
+                : _cpOut(legs[i].amountIn, 100_000e18, 160_000e18);
+            assertEq(legs[i].expectedOut, pays, "a leg is promised other than what its reserves pay");
+            paid += pays;
+            spent += legs[i].amountIn;
+        }
+        assertTrue(legs[0].pool != legs[1].pool, "both legs on one pair");
+        assertEq(spent, amountIn, "the legs do not spend the order");
+        assertEq(plan.best.totalOut, paid, "the plan promises other than what its legs pay");
+        assertGt(paid, _cpOut(amountIn, 100_000e18, 160_000e18),
+            "the order is paid no more than the honest pair alone pays it");
+    }
+
+    /// The constant-product rule at 30 bps, written here and not read from the code under test.
+    function _cpOut(uint256 x, uint256 rIn, uint256 rOut) internal pure returns (uint256) {
+        return (997 * x * rOut) / (1000 * rIn + 997 * x);
     }
 
     // =========================================================================

@@ -38,14 +38,18 @@ for every class, is [`docs/assurance/threats.json`](assurance/threats.json).
 - **A fee-on-transfer or rebasing token's own cut is the token's.** Every amount that matters is a
   measured balance delta, and the caller's minimum is checked against what the recipient actually
   received, so a transfer tax cannot take a swap below it. A taxing token that delivers less than
-  the quote but at least the signed minimum is not a finding. A rebasing bridge token whose
-  restatement fires inside the swap, over a balance the Router already held, cuts that balance in
-  the swapper's delivery: to the Router it is a short delivery, bounded by the same minimum, and
-  the Router keeps the balance it held in the units it measures. The route floors (the protocol
+  the quote but at least the signed minimum is not a finding. A rebasing bridge or input token
+  whose restatement fires inside the swap, over a balance the Router already held, cuts that
+  balance in the swapper's delivery: to the Router it is a short delivery, bounded by the same
+  minimum, and the Router keeps the balance it held in the units it measures. Known residual: a
+  restatement fired inside the legs' window of a hop split over two or more legs reaches the held
+  balance by the cut on the later legs' amounts, which were sized before it; measuring every leg
+  would cost one more balance read per leg on every swap. The route floors (the protocol
   floor and the caller's single-output floor) price gross output, so they are read against the
   gross the venues declared paying; a tax on the output token neither trips them nor relaxes them,
   and the net is checked against the caller's minimum where it lands. Documented in
-  `docs/assurance/threats.json` (`SOK-FOT`, `BRIDGE-DELTA-NEGATIVE-RESTATEMENT`),
+  `docs/assurance/threats.json` (`SOK-FOT`, `BRIDGE-DELTA-NEGATIVE-RESTATEMENT`,
+  `INPUT-DELTA-NEGATIVE-RESTATEMENT`),
   `docs/WHITEPAPER.md` §5 (Fee-on-transfer) and the `ExecutionProof` NatSpec in
   `src/BlazePhoenixRouter.sol`.
 - **Token metadata is data, not instructions.** The MCP server strips invisible, control,
@@ -119,7 +123,17 @@ for every class, is [`docs/assurance/threats.json`](assurance/threats.json).
   over it, as long as an attested leg clears its own floor. A last hop whose legs are all blind
   and that declares no figure has none to hold: the protocol floor is not armed and `userMinOut`
   is the only bound. `userMinOut` is read on what reaches the recipient and no declaration moves
-  it, so it is the caller's bound inside the band as well.
+  it, so it is the caller's bound inside the band as well. Where a leg of the last hop could not
+  be quoted in frame, the figure the protocol floor is a fraction of carries that leg's attested
+  figure, and where a leg is blind (neither quoted nor attested) the hop's declared figure when
+  that is larger; `ExecutionProof.quoted` publishes the same figure, so that part of it is the
+  caller's word, not a measurement, and is not reproducible by `eth_call` (the `ExecutionProof`
+  NatSpec in `src/BlazePhoenixRouter.sol`).
+  A leg of the last hop fed more than its plan (the bridge delivered more than hop 1 planned,
+  and the Router keeps nothing) is held to its attested rate on all of it: when the rate it fills
+  at falls more than a fifth below the attested one (a thin pool force-fed the surplus) it is
+  refused with `RouterE(5)`, fail-closed; the caller keeps the input and a fresh quote sizes the
+  leg on what arrives.
   Documented in `docs/assurance/threats.json` (`SOK-FOT`).
 - **A buy of a token that taxes the venue-to-Router transfer settles only under the per-leg floor,
   the hop budget and the last hop's measured floor.** The first two take their base from the
@@ -138,6 +152,74 @@ for every class, is [`docs/assurance/threats.json`](assurance/threats.json).
   for such a token is refused; derive it from a simulated delivery instead (the swap entry points
   return the amount delivered, so an `eth_call` of the swap gives it). Documented in
   `docs/assurance/threats.json` (`SOK-FOT`).
+- **The median band has two edges.** A venue priced above the base by more than the band's width
+  (the fees and the probes' error bounds) is dropped like one priced below, even when it would pay
+  more: that edge keeps a shallow venue with a marginal price that is too good out of the plan.
+  Two honest venues away from rest (a stable pair skewed before arbitrage) therefore route
+  through the deeper one alone. Pinned by `test_limit_ARowPricedAboveTheBandIsDropped`. The base
+  is the depth-weighted median (`Math._wMedian`): moving it takes at least half of the rows' mass.
+  A base that holds that mass and drops an honest venue h over the top leaves a round trip G open
+  between h and itself, with 1 + G > 1 / (1 - f*) (f* the base's fee, counted twice at the upper
+  edge), and the user's loss against h stays under 1 - (1 + G)^-3 <= 3G: hurting the user by L
+  leaves at least L/3 to whoever closes the gap. A row dropped below loses nothing: its measured
+  rate is under the base's. Derivation in `Math` (THE BAND); pinned by
+  `testFuzz_ADropCostsTheUserUnderThreeTimesTheArbitrageAtTheBase`. Not bounded: the
+  arbitrageur's gas.
+- **A registered V2 pair is quoted at the registry's fee.** The contract does not read a V2
+  pair's fee from the pair: a registry row is quoted and executed at 30 bps, and a row only
+  discovery found at the fee its factory row declares (30 bps when that is absent or above
+  100 bps; `Core.effV2Fee`). At execution the Router asks the pair for the amount that same
+  formula gives, and the pair pays it whole or reverts on its own invariant
+  (`Router._execPairAmt`). A pair that charges more than its row says therefore reverts the swap
+  routed through it and never fills short: the user's tokens do not move, and the cost is the
+  reverted transaction.
+- **A wrapper leg is priced only by its adapter's `quote` view** (`Core.gateQuote`). A wrapper
+  without that view, or one whose walk cannot fill the whole input (the Liquidity Book and Algebra
+  Integral adapters then answer 0), is quoted at 0 and gets no share of the order. This fails
+  closed: a venue is never priced above what it fills.
+- **A token's `balanceOf` is read as the token answers it** (`Core.heldBy`, the Router's
+  concentrated-liquidity callback). A token that misreports its balances deceives the
+  measurements of the legs that trade it; what it can take is from that token's own pairs.
+- **One quote context per candidate per hop: an accepted exception to the gas rule.** The Solver's
+  scan (`_v4Stops`) builds every candidate's quote context once per hop and hands each build its
+  list. Against the form it replaces, measured in the default profile on the 17 gas keys of
+  `test/SqSameAnswer.t.sol` and `test/SingleBarAtASaturatedCeiling.t.sol`: nine keys fall, one is
+  unchanged and seven rise. One rise is above the rule's bound, on
+  `test_Sq_SameAnswer_NoRouteOverTwoBridges` (+6,294 gas, +0.085 %); the other six are at most
+  3,144 and the rises sum to 20,328. The Solver is 53 bytes smaller. Measured operator by
+  operator, the movement is the via-IR frame layout of `_buildHop`: it is sub-additive across
+  operators and has no per-book cost (the key that moved most between the forms measured walks no
+  V4 book at all). The rule itself (new gas at or below the reference on every key) stands for
+  every other change.
+
+- **A V4 leg fills within 256 bitmap words of the price it finds.** A plan reads at most 256
+  bitmap words of a V4 book (256 tick spacings each) from the pool's tick, and a leg's fill is
+  held to the same distance from the tick the pool is at when the leg runs. The bound is on the
+  price: after an exact leg the pool's price is not past the price of the tick 65,536 tick
+  spacings from that tick (the extreme tick of its side when that is nearer), and a
+  price-limited leg runs at most 256 windows of one word each. It is a bound on bitmap words:
+  the pool's swap reads at most 256 words of the book for the leg, whatever a third party did to
+  the book between the plan and the fill. An order over a book whose liquidity lies within that
+  distance is filled whole. An order whose next liquidity lies further away settles what the
+  pools filled within the reach, or reverts whole under the floors every order is held to. When
+  it settles, the recipient receives the fill's output; the payer is debited what the pools
+  charged and the protocol fee, taken where the fee calendar (`Core.feeCalendar`) puts it for
+  the route: on a hop's input, or on the output of a direct route into a bridge token. What the
+  fill did not spend returns to the payer in the same transaction, in the token the Router holds
+  it in: the order's input token (the wrapped token for an order paid in the native asset), and
+  the bridge token of a route whose second hop filled in part. The Router and the Hub hold none
+  of the route's tokens afterwards. The exact door (`previewRouteExact`) answers a pair: the
+  route with every leg attested again in the state it was asked in, and an amount. An order
+  that carries that route, sent in that state, settles that amount, or the Router refuses it
+  and the amount is zero. Integrators send the route the door hands back: a route attested in
+  another state of the book is refused (`RouterE(5)`) once its attestations no longer hold,
+  whatever the door answers for it. The reach is an
+  accepted exception to the gas rule: +4,042 gas per order with an exact V4 leg (mock), measured
+  on `test_HonestRoute_PoolA_Settles`. Pinned by the `StaysInsideTheReach` and `PastTheReach`
+  scenes of `test/V4TailLimitedLeg.t.sol`, the price bound by `test/V4ReachIsAPriceBound.t.sol`,
+  the dry run's zero by `test/QuoterDryRunZeroIsAnAnswer.t.sol`, and the family by the 48 drawn
+  cells of `test/V4ReachBlind.t.sol`, each half of a cell showing an order that settled and was
+  paid or declared empty by construction.
 
 ## Out of scope
 

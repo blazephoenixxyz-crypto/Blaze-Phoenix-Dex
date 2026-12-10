@@ -144,7 +144,7 @@ flowchart TD
     S -->|"quote each leg via one evaluator"| C[Core · measured math]
     R -->|"execute + measure delta at the seam"| V{{Live venues}}
     C -.->|"same evaluator prices the floor"| R
-    R -->|"delivered ≥ max(protocol floor, userMinOut)"| U
+    R -->|"declared ≥ protocol floor · delivered ≥ userMinOut"| U
 ```
 
 | Contract | Role |
@@ -244,7 +244,7 @@ holding. Nothing here asks to be taken on trust.
 | Guarantee | Enforced by | Check it yourself |
 |---|---|---|
 | No swap without the caller's own floor | `RouterE(10)` on every value door when `userMinOut == 0` | `forge test --match-path test/A1EveryValueDoorRefusesZeroMinOut.t.sol` |
-| Delivered output ≥ max(protocol floor, `userMinOut`), or the swap reverts | the Router's settlement check, priced by the Core evaluator | `halmos --contract CoreFormalGateSpec` |
+| The route floors read the output the venues declared (gross); `userMinOut` reads the delivery measured at the recipient; else the swap reverts | the Router's settlement check, priced by the Core evaluator | `halmos --contract CoreFormalGateSpec` |
 | The quote and the enforced floor agree | one evaluator for preview and execution | `forge test --match-path test/PreviewExecutionParity.t.sol` |
 | No reentry during a swap, pool callbacks and the output transfer included | a transient (`tstore`) lock spanning the swap | `forge test --match-path test/ReentryFromTheOutputTransfer.t.sol` |
 | The Router ends a swap holding nothing of what it moved, with the single rounding bound for share tokens stated and pinned | balance-delta settlement | `forge test --match-path test/RouterBalanceAfterSettlement.t.sol` |
@@ -267,14 +267,14 @@ above is the place for it.
 | Apparatus | At this commit | Counted from |
 |---|---:|---|
 | Contracts in `src/` | 7 | `src/*.sol` |
-| Test declarations | 3,676 | `function test*` / `invariant*` / `check*` under `test/` |
-| Test files | 526 | `test/**/*.t.sol` |
+| Test declarations | 4,191 | `function test*` / `invariant*` / `check*` under `test/` |
+| Test files | 563 | `test/**/*.t.sol` |
 | Fork suites against live liquidity | 40 | `test/fork/*.t.sol` |
-| Stateful invariants | 54 | `function invariant*` |
+| Stateful invariants | 55 | `function invariant*` |
 | Symbolic properties (Halmos) | 21 | `function check*` |
-| Curated mutants, each paired with the test that must kill it | 1,982 | entries in `.github/scripts/mutants.py` |
+| Curated mutants, each paired with the test that must kill it | 2,207 | entries in `.github/scripts/mutants.py` |
 | Certora Prover specifications | 4 | `certora/**/*.spec` |
-| Gas snapshots, each a measured figure CI re-measures | 69 | `snapshots/*.json` |
+| Gas snapshots, each a measured figure CI re-measures | 70 | `snapshots/*.json` |
 | Contracts whose runtime size is pinned to the byte | 16 | `.sizes-snapshot` |
 | CI workflows | 11 | `.github/workflows/*.yml` |
 | Researchers credited | 76 | `SECURITY_HALL_OF_FAME.md` |
@@ -301,14 +301,14 @@ above is the place for it.
 | `BlazePhoenixAdapterInfinityBin` | 5,205 | 19,371 |
 | `BlazePhoenixAdapterInfinityCL` | 5,514 | 19,062 |
 | `BlazePhoenixAdapterLB` | 3,114 | 21,462 |
-| `BlazePhoenixCore` | 19,303 | 5,273 |
+| `BlazePhoenixCore` | 22,258 | 2,318 |
 | `BlazePhoenixGate` | 10,758 | 13,818 |
 | `BlazePhoenixGateWrapper` | 4,414 | 20,162 |
-| `BlazePhoenixHub` | 21,780 | 2,796 |
-| `BlazePhoenixMath` | 9,768 | 14,808 |
-| `BlazePhoenixQuoter` | 19,892 | 4,684 |
-| `BlazePhoenixRouter` | 22,717 | 1,859 |
-| `BlazePhoenixSolver` | 21,349 | 3,227 |
+| `BlazePhoenixHub` | 21,956 | 2,620 |
+| `BlazePhoenixMath` | 9,999 | 14,577 |
+| `BlazePhoenixQuoter` | 22,484 | 2,092 |
+| `BlazePhoenixRouter` | 23,569 | 1,007 |
+| `BlazePhoenixSolver` | 23,263 | 1,313 |
 <!-- protocol-constants:end -->
 
 ### Gas case studies (measured; linked as they are published)

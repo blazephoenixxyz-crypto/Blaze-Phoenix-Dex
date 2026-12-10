@@ -63,7 +63,15 @@ contract RatesAlignmentBandTest is Test {
         return (997 * x * rOut) / (1000 * rIn + 997 * x);
     }
 
+    /// History (2026-12-10): red from 09ef02e to 201742b ("pre-condicao: R fora da banda"). R
+    /// is an attested pair priced above the base, a measured row, and it stays whatever the base
+    /// is (`BlazePhoenixMath._measuredAbove`). The alignment this test reads needs a cands[0] the
+    /// band drops, so R is now a pair the contract only models: it states a stable curve by
+    /// Camelot's name (one reader, `BPC.statesStableCurve`), with the same reserves, psi and
+    /// quote. The measured row is the twin below.
+    /// Mutant MV-6a (the pair's curve is not read): R stays and a leg sits on it.
     function test_ArgmaxRatesIndexaAPoolErrada() public {
+        vm.mockCall(address(R), abi.encodeWithSelector(0x9e548b7f), abi.encode(uint256(1)));
         RoutePlan memory p = solver.findBestRoutePlan(address(tA), address(tB), ORDER);
         assertEq(p.best.hops.length, 1, "pre-condicao: rota directa");
         Leg[] memory legs = p.best.hops[0].legs;
@@ -84,5 +92,37 @@ contract RatesAlignmentBandTest is Test {
         // O duplo fallback promete: a rota devolvida nunca fica abaixo da melhor
         // perna unica entre {mais funda, melhor taxa marginal}.
         assertGe(p.best.totalOut, soB, "o gate devia ter avaliado a perna unica em Bp");
+    }
+
+    /// The measured twin: the same three pairs, and R states no other curve. Its quote is the
+    /// formula it pays on, so it stays above the base with the highest psi, and the plan sends
+    /// the order where it is paid most: every leg is promised what its pair's reserves pay, and
+    /// the plan more than the best single leg on D or on Bp.
+    /// Mutant MV-1 (the union with the measured rows is gone): no leg on R.
+    function test_AMeasuredPairAboveTheBaseStaysAndThePlanPaysMoreThanEitherHonestLeg() public {
+        RoutePlan memory p = solver.findBestRoutePlan(address(tA), address(tB), ORDER);
+        assertEq(p.best.hops.length, 1, "the route is not direct");
+        Leg[] memory legs = p.best.hops[0].legs;
+
+        bool onR;
+        uint256 paid;
+        uint256 spent;
+        for (uint256 i; i < legs.length; i++) {
+            address pool = legs[i].pool;
+            uint256 pays = pool == address(R) ? _v2out(legs[i].amountIn, 100_000e18, 300_000e18)
+                : pool == address(D) ? _v2out(legs[i].amountIn, 1_000_000e18, 1_000_000e18)
+                : _v2out(legs[i].amountIn, 900_000e18, 904_500e18);
+            assertTrue(pool == address(R) || pool == address(D) || pool == address(Bp), "a leg on none of the three");
+            assertEq(legs[i].expectedOut, pays, "a leg is promised other than what its reserves pay");
+            onR = onR || pool == address(R);
+            paid += pays;
+            spent += legs[i].amountIn;
+        }
+        assertTrue(onR, "a measured pair above the base was dropped");
+        assertEq(spent, ORDER, "the legs do not spend the order");
+        assertEq(p.best.totalOut, paid, "the plan promises other than what its legs pay");
+        uint256 soD = _v2out(ORDER, 1_000_000e18, 1_000_000e18);
+        uint256 soB = _v2out(ORDER, 900_000e18, 904_500e18);
+        assertGt(paid, soD > soB ? soD : soB, "the order is paid no more than the best honest leg alone");
     }
 }

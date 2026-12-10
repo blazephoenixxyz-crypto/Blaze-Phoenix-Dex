@@ -115,7 +115,7 @@ contract BlazePhoenixSolver {
     /// @dev The funnel's horizon (`_heldBooks`, I-FUNNEL-STRETCHES): the stretches it reads of each
     ///      singleton book under the bar, the current tick and the next. Fixed, so what the funnel
     ///      reads on a pair is two stretches a book, never a figure a book declares.
-    uint256 private constant FUNNEL_STRETCHES = 2;
+    uint256 private constant FUNNEL_STRETCHES = BPC.FUNNEL_STRETCHES;   // one number, read by the weights too (EQ-W)
 
 
     /// @notice Skip the full CREATE2 discovery sweep when the pair already has at
@@ -381,6 +381,8 @@ contract BlazePhoenixSolver {
             Hop memory hop = r.hops[h];
             uint256 was = hop.expectedOut;
             uint256 sum;
+            // A price-limited first leg promises its rank pro rata, not whole (`BPC.limitedHopOut`).
+            (bool lim, ) = BPC.v4Limit(hop.legs.length == 0 ? bytes32(0) : hop.legs[0].auxId);
             if (num != den) hop.amountIn = BPC.mulDiv(hop.amountIn, num, den);
             for (uint256 l; l < hop.legs.length; ) {
                 Leg memory g = hop.legs[l];
@@ -390,9 +392,10 @@ contract BlazePhoenixSolver {
                     (g.expectedOut, reads) = BPC.v3PaysOnBudget(g.pool, g.amountIn, g.zeroForOne, p, reads);
                     if (g.expectedOut < p) fl = _fell(fl, hop.tokenIn, hop.tokenOut, g.pool);
                 }
-                sum += g.expectedOut;
+                if (l != 0 || !lim) sum += g.expectedOut;
                 unchecked { ++l; }
             }
+            if (lim) sum = BPC.limitedHopOut(hop.legs[0].expectedOut, hop.legs[0].amountIn, sum, hop.amountIn);
             hop.expectedOut = sum;
             if (sum != was) fell = true;
             (num, den) = (sum, was);
@@ -526,7 +529,7 @@ contract BlazePhoenixSolver {
         // the legs-per-hop limit applies to it like to any other. It used to
         // use the global ceiling (MAX_LEGS, gone since 2026-11-06) and could
         // spend the entire budget on a single hop.
-        (Hop memory hop, uint256 up, bool held) = _buildHop(tIn, tOut, amountIn, cands, MAX_LEGS_PER_HOP, m.walk | CUT | dec << 8);
+        (Hop memory hop, uint256 up, bool held) = _hop(tIn, tOut, amountIn, cands, m.walk | CUT | dec << 8);
         if (hop.expectedOut == 0) return;
         // One assembly for every route, one hop or two: one producer of the impact and the floor.
         Hop[] memory hops = new Hop[](1);
@@ -580,7 +583,7 @@ contract BlazePhoenixSolver {
             // judgement alone. The stage's rank is the larger of the two lower bounds.
             uint256 rk;
             for (uint256 k; ; ) {
-                (Hop memory h, uint256 up, bool hh) = _buildHop(path[i], path[i + 1], k == 0 ? p : r, cands, MAX_LEGS_PER_HOP, (i == 0 ? m.walk | CUT : m.walk) | dec << 8);
+                (Hop memory h, uint256 up, bool hh) = _hop(path[i], path[i + 1], k == 0 ? p : r, cands, (i == 0 ? m.walk | CUT : m.walk) | dec << 8);
                 if (hh) held = true;
                 if (k == 0) {
                     if (h.expectedOut == 0 || h.legs.length == 0) return;
@@ -603,13 +606,148 @@ contract BlazePhoenixSolver {
     //  HOP CONSTRUCTION — depth-weighted allocation
     // =========================================================================
 
+    /// @dev A hookless V4 book whose deep walk stopped short of the hop's input (`BPC.v4Stop`):
+    ///      its seat among the candidates, the rank the walk verified, the input it spent, the
+    ///      sqrt price where it stopped and the fee it charged.
+    struct V4Stopped { PoolInfo cand; uint256 rank; uint256 used; uint160 sStop; uint24 fee; }
+
+    /// @dev What the scan's walk of a hookless V4 book answered about its quote of the hop's
+    ///      input (`BPC.v4StopQuote`): the quote at bar 0 and `cp`, from which `BPC.atBar` gives
+    ///      that book's quote of that input at any bar. `cand` is the seat the scan walked: the
+    ///      record is found by the candidate itself, wherever the build has moved it.
+    struct V4Walk { PoolInfo cand; uint256 out; uint256 rank; uint256 hi; uint256 cp; }
+
+    /// @dev One hop of `amountIn` over `cands`. A hookless V4 book whose deep walk stops short
+    ///      of the input has a book past anything its quote verified. The one ranked highest,
+    ///      `h`, may then ride as a price-limited first leg ahead of `e`, the hop built from the
+    ///      candidates with no such stop, one leg fewer: `h` spends out of the hop's whole input
+    ///      up to the tick where its rate no longer pays `z`, `e`'s own average rate
+    ///      (`BPC.v4LimitTick`), and `e`'s legs share what it leaves in their own proportions.
+    ///      Every unit `h` fills pays at least `z`, and `e` scaled down keeps at least its
+    ///      average (its output is concave in its input), so the hop pays at least what `e`
+    ///      alone promised. `h` rides only when its verified rank also pays `z` over the input it
+    ///      verified; otherwise the hop is built from every candidate, as it always was.
+    function _hop(address tIn, address tOut, uint256 amountIn, PoolInfo[] memory cands, uint256 mode)
+        private view returns (Hop memory hop, uint256 up, bool held)
+    {
+        (PoolInfo[] memory ex, V4Stopped memory s, V4Walk[] memory ws, QuoteCtx[] memory xs, QuoteCtx[] memory xe) =
+            _v4Stops(tIn, amountIn, cands, mode);
+        if (s.sStop != 0) {
+            (hop, up, held) = _buildHop(tIn, tOut, amountIn, ex, MAX_LEGS_PER_HOP - 1, mode, ws, xe);
+            bool on;
+            (on, hop, up) = _limitedHop(hop, up, s, tIn);
+            if (on) return (hop, up, held);
+        }
+        return _buildHop(tIn, tOut, amountIn, cands, MAX_LEGS_PER_HOP, mode, ws, xs);
+    }
+
+    /// @dev Every hookless V4 candidate walked deep for `amountIn` (`BPC.v4Stop`): `s` the one
+    ///      that stopped short with the highest rank (`s.sStop == 0`: none did), `ex` the
+    ///      candidates that did not stop short, in their order, and `ws` what each of those
+    ///      walks answered about the book's quote of `amountIn` (I-BAR): the one walk of that
+    ///      book for the hop's whole input, read by every build of this hop (`_quoteOnce`).
+    ///      SQ2: it is also the hop's one builder of quote contexts. Every candidate of the hop,
+    ///      of any kind, walked or not, has one context (`_ctx`), built here once: `xs` holds
+    ///      them seat-aligned to `cands`, `xe` to `ex`, and every build of the hop is
+    ///      handed the list aligned to its own candidates - no build builds a context, and none
+    ///      looks one up.
+    function _v4Stops(address tIn, uint256 amountIn, PoolInfo[] memory cands, uint256 mode)
+        private view returns (PoolInfo[] memory ex, V4Stopped memory s, V4Walk[] memory ws, QuoteCtx[] memory xs, QuoteCtx[] memory xe)
+    {
+        uint256 n = cands.length;
+        ex = new PoolInfo[](n);
+        xs = _seats(n);
+        xe = _seats(n);
+        // `n` record seats, none filled (`_seats`): the list is cut to the `m` written below.
+        assembly ("memory-safe") {
+            ws := mload(0x40)
+            mstore(ws, n)
+            mstore(0x40, add(ws, shl(5, add(n, 1))))
+        }
+        uint256 k;
+        uint256 m;
+        for (uint256 i; i < n; ) {
+            PoolInfo memory c = cands[i];
+            xs[i] = _ctx(c, tIn, uint8(mode >> 16), uint8(mode >> 8));
+            uint160 st;
+            if (c.hooks == address(0) && BPC.kindHasAny(c.kind, BPC.A_CONC_SING)) {
+                uint256 r;
+                uint256 u;
+                uint24 f;
+                V4Walk memory w = V4Walk(c, 0, 0, 0, 0);
+                (r, u, st, f, w.out, w.rank, w.hi, w.cp) = BPC.v4StopQuote(xs[i], amountIn);
+                ws[m] = w;
+                unchecked { ++m; }
+                if (st != 0 && r > s.rank) s = V4Stopped(c, r, u, st, f);
+            }
+            if (st == 0) { ex[k] = c; xe[k] = xs[i]; unchecked { ++k; } }
+            unchecked { ++i; }
+        }
+        assembly ("memory-safe") { mstore(ex, k) mstore(xe, k) mstore(ws, m) }
+    }
+
+    /// @dev I-BAR, the reader: `cand`'s quote of `amt` at `bar`. A book the scan walked for
+    ///      this hop's input is not walked again: its quote at any bar is `BPC.atBar` of what
+    ///      that walk answered. `ws` never leaves the `_hop` that filled it, so `amt` is the
+    ///      amount it was walked for and `x` the context it was walked in (the decimals a
+    ///      context carries feed only the depth, which no reader of this takes).
+    function _quoteOnce(V4Walk[] memory ws, PoolInfo memory cand, QuoteCtx memory x, uint256 amt, uint256 bar)
+        private view returns (uint256, uint256, uint256)
+    {
+        for (uint256 j; j < ws.length; ) {
+            V4Walk memory w = ws[j];
+            PoolInfo memory c = w.cand;
+            bool same;
+            assembly ("memory-safe") { same := eq(c, cand) }
+            if (same) return BPC.atBar(w.out, w.rank, w.hi, w.cp, bar);
+            unchecked { ++j; }
+        }
+        return _quote(x, amt, bar);
+    }
+
+    /// @dev `e` (with `upE`, its rank above its promise) behind the price-limited leg of `s`,
+    ///      when it rides (`_hop`). `z` is `e`'s average rate, rounded up: the bar each unit of
+    ///      the limited leg must pay. The hop's input stays `e`'s; its promise is the limited
+    ///      leg's verified rank pro rata to the part of that input it covers, plus `e`'s promise
+    ///      pro rata to the rest.
+    function _limitedHop(Hop memory e, uint256 upE, V4Stopped memory s, address tIn)
+        private pure returns (bool on, Hop memory hop, uint256 up)
+    {
+        uint256 xE = e.amountIn;
+        if (e.legs.length == 0 || xE == 0) return (false, hop, 0);
+        uint256 z = BPC.mulDivUp(e.expectedOut, 1e18, xE);
+        if (s.rank < BPC.mulDivUp(z, s.used, 1e18)) return (false, hop, 0);
+        PoolInfo memory c = s.cand;
+        bool zfo = c.token0 == tIn;
+        int24 tick;
+        (on, tick) = BPC.v4LimitTick(z, s.fee, s.sStop, zfo);
+        if (!on) return (false, hop, 0);
+        uint256 n = e.legs.length;
+        Leg[] memory legs = new Leg[](n + 1);
+        legs[0] = Leg({
+            pool: c.pool, hooks: c.hooks, kind: c.kind,
+            fee: c.fee, tickSpacing: c.tickSpacing,
+            zeroForOne: zfo, stable: c.stable,
+            amountIn: s.used, expectedOut: s.rank,
+            auxId: bytes32(uint256(uint160(zfo ? c.token1 : c.token0)) | uint256(uint24(tick)) << 160 | 1 << 184)
+        });
+        for (uint256 i; i < n; ) { legs[i + 1] = e.legs[i]; unchecked { ++i; } }
+        uint256 a = s.used < xE ? s.used : xE;
+        hop = Hop({
+            tokenIn: e.tokenIn, tokenOut: e.tokenOut, amountIn: xE,
+            expectedOut: BPC.limitedHopOut(s.rank, s.used, e.expectedOut, xE),
+            legs: legs
+        });
+        up = BPC.mulDiv(upE, xE - a, xE);
+    }
+
     /// @dev `held`: a capacity-held candidate ranked at its cap could still change what this
     ///      hop chose - a leg of the split held at the cap, or a held single whose quote is
     ///      above what the gate asks of it. Such a build is settled by the walk
     ///      (`findBestRoutePlan`).
     function _buildHop(
         address tIn, address tOut, uint256 amountIn,
-        PoolInfo[] memory cands, uint8 budget, uint256 mode
+        PoolInfo[] memory cands, uint8 budget, uint256 mode, V4Walk[] memory ws, QuoteCtx[] memory xs
     ) private view returns (Hop memory hop, uint256 up, bool held) {
         uint256 n = cands.length;
         if (n == 0) return (hop, 0, false);
@@ -620,7 +758,7 @@ contract BlazePhoenixSolver {
         // none, a pair of one row: that quote then reads them itself). No probe pass ran, so
         // there are no readings of the holdings to hand over (an empty list, not a zero):
         // `_singleLeg` reads them itself, past the quote, if there is one.
-        if (n == 1) { uint256 f; (hop, up, , f) = _singleLeg(tIn, tOut, amountIn, cands[0], mode, 0, _ctx(cands[0], tIn, uint8(mode >> 16), uint8(mode >> 8)), new uint256[](0), 0); return (hop, up, f != 0); }
+        if (n == 1) { uint256 f; (hop, up, , f) = _singleLeg(tIn, tOut, amountIn, cands[0], mode, 0, xs[0], new uint256[](0), 0, ws); return (hop, up, f != 0); }
 
         // =========================================================================
         //  STAGE 1 — MARGINAL-PRICE MEDIAN AND NO-ARBITRAGE BAND  (single probe pass)
@@ -691,7 +829,6 @@ contract BlazePhoenixSolver {
         // full-size singles (test/DecimalsReadOncePerHop.t.sol). Encoded +1 (see
         // QuoteCtx.decIn1): 0 would mean "not filled" and there are tokens with
         // genuinely 0 decimals; a list of two rows or more always carries them.
-        uint8 dIn1_ = uint8(mode >> 16);
         uint8 dOt1_ = uint8(mode >> 8);
         // CAPITAL ANCHOR. Truth votes with capital, not with existence: dust
         // pools with stale prices can form a fake majority and vote the
@@ -722,14 +859,13 @@ contract BlazePhoenixSolver {
         // the cached arrays. Keeps this loop's via-IR frame minimal: only the
         // arrays, probe and the index stay live across iterations.
         uint256[] memory balsOut = new uint256[](n);
-        // ONE CONTEXT PER CANDIDATE PER BUILD (SQ2). The probe, the split's share and the
-        // gate's full-size single quote the same candidate in the same context, so it is built
-        // here once (a singleton kind asks the Hub for its manager in it) and rides in `xs`,
+        // ONE CONTEXT PER CANDIDATE PER HOP (SQ2). The scan's walk, the probe, the split's share
+        // and the gate's full-size single quote the same candidate in the same context, so it
+        // is built once, by the scan (`_v4Stops`: a singleton kind asks the Hub for its manager
+        // in it), and comes in `xs`,
         // seat-aligned to `cands` like `balsOut` - whose reading the single takes as well,
         // instead of asking the token a second time (test/SqSameAnswer.t.sol).
-        QuoteCtx[] memory xs = _seats(n);
         for (uint256 i; i < n; ) {
-            xs[i] = _ctx(cands[i], tIn, dIn1_, dOt1_);
             // S2: the probe rate is a RANKING figure, so it reads the deep rank (bar 0), not the
             // sixteen-stretch promise that dust inside the probe's reach can cut.
             (uint256 d, uint256 o, uint256 f, uint256 e, uint256 eo) = BPC.universalProbe(xs[i], probe, 0, true, amountIn);
@@ -794,9 +930,13 @@ contract BlazePhoenixSolver {
         // delegatecall per hop, static inside the solve's
         // staticcall (EIP-214). The library works on its own ABI copy of the arrays and answers
         // with `map`: position i now holds the candidate that stood at map[i]. The hop replays
-        // the map on its own arrays, so `cands` is permuted in place exactly as before (the
-        // second pass of `_planViaBridges` reads it again), and `rates` with it: each leg's place
-        // is tried on its probe rate (EVERY LEG PAYS FOR ITS PLACE, below).
+        // the map on its own arrays, so the `cands` this build was handed is permuted in place,
+        // and `rates` with it: each leg's place is tried on its probe rate (EVERY LEG PAYS FOR
+        // ITS PLACE, below). That array is the stage's own only when `_hop` builds from every
+        // candidate; when a limited leg is tried, `_hop` hands this build `ex`, the scan's
+        // fresh array of the candidates that did not stop short (`_v4Stops`), so only `ex` is
+        // permuted and the stage's array, which the second pass of `_planViaBridges` reads
+        // again, keeps its order unless `_hop` then falls back to the build from every one.
         uint256 nBand;
         uint256 sumPsi;
         uint256[] memory psis;
@@ -806,7 +946,7 @@ contract BlazePhoenixSolver {
             uint256 top;
             assembly ("memory-safe") { top := mload(0x40) }
             (nKept, n, sumPsi, map, psis) =
-                BlazePhoenixMath.select(rates, depths, balsOut, fe, cands, tIn, IHubMath(address(hub)), budget);
+                BlazePhoenixMath.select(rates, depths, balsOut, fe, cands, tIn, IHubMath(address(hub)), BlazePhoenixMath.budgetAt(budget, amountIn));
             // G3: the answer must be exactly the canonical encoding of what was decoded. The ABI
             // decoder accepts a longer returndata, so the length is checked against the encoding
             // of the decoded values themselves.
@@ -829,7 +969,7 @@ contract BlazePhoenixSolver {
                 mstore(0x40, add(top, l))
             }
             if (nKept == 0) return (hop, 0, false);
-            if (nKept == 1) { uint256 f; (hop, up, , f) = _singleLeg(tIn, tOut, amountIn, cands[0], mode, 0, xs[0], balsOut, 0); return (hop, up, f != 0); }
+            if (nKept == 1) { uint256 f; (hop, up, , f) = _singleLeg(tIn, tOut, amountIn, cands[0], mode, 0, xs[0], balsOut, 0, ws); return (hop, up, f != 0); }
             nBand = nKept;
         }
         Leg[] memory legs;
@@ -866,7 +1006,11 @@ contract BlazePhoenixSolver {
         // gas cost of the extra legs. The single leg it must beat is the best
         // survivor of the BAND at full size (the funnel cut does not narrow the
         // rivals: [0, nBand)), one full-size quote each.
-        if (legs.length >= 2) {
+        // A SPLIT OF ONE LEG IS GATED TOO: the band kept two rows or more to reach this line, and
+        // a split that came back with one leg (a share rounded to nothing, a leg cut) is not the
+        // best single by construction - its leg is the heaviest row, not the best paying one.
+        // Gated only from two legs up, that leg stood unmeasured against the rows beside it.
+        {
             // `cands[0]` is the highest WEIGHT, that is the DEEPEST - never the best priced -
             // and `argmax(rates)` favours SHALLOW pools, because the rates come from a small
             // probe and are MARGINAL prices. Neither heuristic names the best single leg at
@@ -893,28 +1037,26 @@ contract BlazePhoenixSolver {
             // S2 (Seavia Resources): the singles are compared by RANK, not by the sixteen-stretch
             // promise - a fragmented book must not lose on a figure an outsider can cut. Each rival
             // walks deep only while it could still beat the best so far (`bar = sR`). The
-            // collapse needs the judgement SETTLED: `hMax`, the highest ceiling among the singles
-            // (the chosen one included), must not exceed the chosen rank - no single can still
-            // beat it, and it is itself exact. A quote still truncated after the deep walk thus
-            // keeps the split (the honest pool kept by weight) instead of collapsing on a guess;
-            // a book that simply ends (a mirror pool with dust and nothing beyond) has a low
-            // ceiling and settles. Untruncated, `hMax == sR` and `up == 0`: the old gate exactly.
+            // collapse weighs the split's own verified figure, `totalOut + up` (each leg ranked
+            // at the input its walk verified, the cut in `_split`), against the chosen rank. No
+            // ceiling takes part: a single's ceiling above the chosen rank does not show that
+            // the split pays more, so it keeps no split (6137). Untruncated, `up == 0`: the old
+            // gate exactly.
             // One call site for every single, the first included (its bar is the empty `sR`, 0).
             Hop memory single;
             uint256 sR;
-            uint256 hMax;
             uint256 hF;   // the highest quote among the capacity-held singles ranked at the cap
             for (uint256 i; i < nBand; ) {
-                (Hop memory alt, uint256 aR, uint256 aH, uint256 aF) = _singleLeg(tIn, tOut, amountIn, cands[i], mode, sR, xs[i], balsOut, i);
+                (Hop memory alt, uint256 aR, , uint256 aF) = _singleLeg(tIn, tOut, amountIn, cands[i], mode, sR, xs[i], balsOut, i, ws);
+                // 6175: a single the ceiling would refuse is no rival - chosen, it took the
+                // split's route with it (`_placed`, A DESTROYER LEG LEAVES THE SPLIT).
+                if (alt.legs.length != 0 && _destroys(alt.legs[0])) { unchecked { ++i; } continue; }
                 aR += alt.expectedOut;
-                aH += alt.expectedOut;
-                if (aH > hMax) hMax = aH;
                 if (aF > hF) hF = aF;
                 if (aR > sR) { single = alt; sR = aR; }   // an empty single ranks 0
                 unchecked { ++i; }
             }
             if (
-                hMax <= sR &&   // no single chosen: sR == 0 and the bound below fails
                 totalOut + up < BPC.mulDiv(
                     sR, 1_000_000 + MIN_SPLIT_IMPROVEMENT_PPM, 1_000_000
                 )
@@ -965,19 +1107,59 @@ contract BlazePhoenixSolver {
         address tIn, uint256 amountIn, PoolInfo[] memory cands, uint256[] memory balsOut,
         uint256[] memory rates, QuoteCtx[] memory xs, uint256[] memory psis, uint256 sumPsi, uint256 n, uint256 mode
     ) private view returns (Leg[] memory legs, uint256 totalOut, uint256 committedIn, uint256 up, bool held) {
-        (legs, totalOut, committedIn, up, held) = _split(tIn, amountIn, cands, balsOut, xs, psis, sumPsi, n, mode);
+        {
+            uint256 f;
+            (legs, totalOut, committedIn, up, f) = _split(tIn, amountIn, cands, balsOut, xs, psis, sumPsi, n, mode);
+            held = f != 0;
+        }
+        // A DESTROYER LEG LEAVES THE SPLIT (6175; the root of 3989, reached by the reserve). The
+        // weights count what a row holds of tokenOut, and a probe at or past a row's depth is not
+        // judged on its price (Core.universalProbe answers WAD, the band keeps it): a pair holding
+        // one wei of tokenIn against capital of tokenOut took its weight's share, the ceiling
+        // (`_assembleRouteMulti`) read that leg as a destroyer and refused the WHOLE route, and
+        // the honest pair beside it lost its quote. The ceiling's own question is asked here of
+        // each leg placed, with its own function and its own number: a reserve leg that destroys
+        // leaves as a leg on trial leaves (`_leave`), its weight passes to the others, and the
+        // split is run again - from two legs to one too. The last candidate is not tried: alone
+        // and a destroyer, the order has no route, and the ceiling says so.
+        for (uint256 l; n > 1 && l < legs.length; ) {
+            if (!_destroys(legs[l])) { unchecked { ++l; } continue; }
+            uint256 d;
+            while (cands[d].pool != legs[l].pool) { unchecked { ++d; } }
+            sumPsi -= psis[d];
+            _leave(cands, balsOut, psis, rates, xs, d, n);
+            unchecked { --n; }
+            uint256 f1;
+            (legs, totalOut, committedIn, up, f1) = _split(tIn, amountIn, cands, balsOut, xs, psis, sumPsi, n, mode);
+            if (f1 != 0) held = true;
+            l = 0;
+        }
         while (legs.length > 2) {
             uint256 j = _onTrial(legs, cands, rates, n);
             if (j == n) break;
             sumPsi -= psis[j];
             _leave(cands, balsOut, psis, rates, xs, j, n);
             unchecked { --n; }
-            (Leg[] memory l2, uint256 o2, uint256 c2, uint256 u2, bool h2) =
+            (Leg[] memory l2, uint256 o2, uint256 c2, uint256 u2, uint256 f2) =
                 _split(tIn, amountIn, cands, balsOut, xs, psis, sumPsi, n, mode);
-            if (h2) held = true;   // a held leg leaves the choice unsettled, whichever split is kept
-            if (totalOut + up >= BPC.mulDiv(o2 + u2, 1_000_000 + MIN_SPLIT_IMPROVEMENT_PPM, 1_000_000)) break;
+            if (totalOut + up >= BPC.mulDiv(o2 + u2, 1_000_000 + MIN_SPLIT_IMPROVEMENT_PPM, 1_000_000)) {
+                // A trial refused at the caps leaves the choice unsettled only if its books could
+                // still win it: walked, a leg ranked at its cap pays at most its quote (`_capacity`),
+                // so the trial pays at most `o2 + f2`, and the split kept pays no less walked.
+                if (totalOut + up < BPC.mulDiv(o2 + f2 + u2, 1_000_000 + MIN_SPLIT_IMPROVEMENT_PPM, 1_000_000)) held = true;
+                break;
+            }
+            if (f2 != 0) held = true;   // a held leg leaves the choice unsettled once its split is kept
             (legs, totalOut, committedIn, up) = (l2, o2, c2, u2);
         }
+    }
+
+    /// @dev 6175: the ceiling's question, asked of one reserve leg at the size it was handed
+    ///      (`_legImpactBps` against MAX_ROUTE_IMPACT_BPS, the figures `_assembleRouteMulti`
+    ///      refuses on). The concentrated arm is not asked here: its model figure is re-judged on
+    ///      the book before it refuses (`_judgedOnTheBook`), and the other arms carry no model.
+    function _destroys(Leg memory L) private view returns (bool) {
+        return BPC.kindHas(L.kind, BPC.A_RESERVES) && _legImpactBps(L) >= MAX_ROUTE_IMPACT_BPS;
     }
 
     /// @dev The leg on trial (`_placed`): of the split's legs, the one whose probe paid least, a
@@ -1039,11 +1221,13 @@ contract BlazePhoenixSolver {
 
     /// @dev THE SPLIT ON THE WEIGHTS: the first `n` candidates share `amountIn` by `psis` (of sum
     ///      `sumPsi`), the last takes the remainder. Moved unchanged from `_buildHop`, which runs it
-    ///      again for each leg it tries (`_placed`).
+    ///      again for each leg it tries (`_placed`). `held`: the most its legs ranked at the cap
+    ///      may still pay above it, walked, their quotes less their caps (`_capacity`); zero when
+    ///      no leg is held.
     function _split(
         address tIn, uint256 amountIn, PoolInfo[] memory cands, uint256[] memory balsOut,
         QuoteCtx[] memory xs, uint256[] memory psis, uint256 sumPsi, uint256 n, uint256 mode
-    ) private view returns (Leg[] memory legs, uint256 totalOut, uint256 committedIn, uint256 up, bool held) {
+    ) private view returns (Leg[] memory legs, uint256 totalOut, uint256 committedIn, uint256 up, uint256 held) {
         Leg[] memory tmpLegs = new Leg[](n);
         uint256 legCount;
         uint256 allocated;
@@ -1063,7 +1247,24 @@ contract BlazePhoenixSolver {
             // S2: bar 0 resolves a truncated V4 walk; `rL - outL` is what it found above the
             // promise, summed into the hop's rank (`up`) at once - only a V4 leg has any, and a
             // V4 leg is dropped below only when `outL` is zero. `outL` stays the promise.
-            (uint256 outL, uint256 rL, ) = _quote(xs[i], share, 0);
+            (uint256 outL, uint256 rL, uint256 hL, uint256 used) = BPC.universalQuoteLeg(xs[i], share);
+            // A LEG CARRIES WHAT ITS WALK VERIFIED (6137). `hL > rL` is a walk cut at the deep
+            // limit with input left: past it the book is unread, and `hL` prices that rest at
+            // the stop price, which a book of dust under a thin tail never pays. The gate kept
+            // a split on that ceiling and the order settled under the best row alone
+            // (test/SplitGateHollowCeiling.t.sol). The share is cut to the input the walk spent
+            // (`used`, off the leg's own quote: one walk, `BPC.universalQuoteLeg`), as
+            // `_capacity` cuts a pool's share to what it holds: the freed
+            // input flows on to the last leg. The ceiling has no channel out of this loop:
+            // every kind returns `rank <= hi` (Core, `_v4Ceil`), and a leg that carries only
+            // what its walk verified has `hi == rank`, so the gate reads `up`, what the legs'
+            // walks verified above their promises, and a figure priced at a stop price cannot
+            // reach it. No threshold: the cut is the walk's own stop.
+            if (hL > rL) {
+                allocated -= share - used;
+                share = used;
+                if (share == 0) { unchecked { ++i; } continue; }
+            }
             if (outL != 0) up += rL - outL;
             // A reserve-shaped pool can never pay more than it holds (out < reserveOut <=
             // balance on an honest pair), so a promise above its tokenOut holdings comes
@@ -1109,7 +1310,7 @@ contract BlazePhoenixSolver {
                 uint256 keep;
                 uint256 f;
                 (keep, outL, f) = _capacity(cands[i], tIn, share, outL, balsOut[i], mode);
-                if (f != 0) held = true;
+                if (f != 0) held += f - outL;   // held: what the walk may still pay above the caps
                 allocated -= share - keep;
                 share = keep;
                 if (share == 0 || outL == 0) { unchecked { ++i; } continue; }
@@ -1327,16 +1528,16 @@ contract BlazePhoenixSolver {
 
     function _singleLeg(
         address tIn, address tOut, uint256 amountIn, PoolInfo memory cand, uint256 mode, uint256 bar,
-        QuoteCtx memory x, uint256[] memory holdingsOut, uint256 i
+        QuoteCtx memory x, uint256[] memory holdingsOut, uint256 i, V4Walk[] memory ws
     ) private view returns (Hop memory hop, uint256 up, uint256 hi, uint256 f) {
         // S2: `up` is the rank above the promise and `hi` the ceiling above it (deep V4 walk,
         // gated by `bar`, `v4WalkRank`; both zero elsewhere). They only order, never promise.
         // `f` is `_capacity`'s third answer: the quote of a leg ranked at its cap.
-        // `x`: the candidate's context, built once per build (`_buildHop`). `holdingsOut`, `i`: the
+        // `x`: the candidate's context, built once per hop by the scan (`_v4Stops`). `holdingsOut`, `i`: the
         // probe pass's readings of the pools' tokenOut holdings and the candidate's seat in
         // them; no readings at all for a lone candidate, which saw no probe pass.
         uint256 out_;
-        (out_, up, hi) = _quote(x, amountIn, bar);
+        (out_, up, hi) = _quoteOnce(ws, cand, x, amountIn, bar);
         up -= out_;
         hi -= out_;
         if (out_ == 0) return (hop, 0, 0, 0);
@@ -1395,8 +1596,8 @@ contract BlazePhoenixSolver {
     ///        EIP-2929 does not make it free (USDC is a proxy with delegatecall
     ///        inside). With 16 candidates: +2.2% -> +0.7% of the solve.
     /// @dev The Core's quote context of `cand` for an input of `tIn`: one builder, called once
-    ///      per candidate per build (`_buildHop`), for the band's probe (`BPC.universalProbe`)
-    ///      and for every quote of that candidate (`_quoteWithDepth`).
+    ///      per candidate per hop (`_v4Stops`), for the scan's walk, the band's probe
+    ///      (`BPC.universalProbe`) and every quote of that candidate (`_quoteWithDepth`).
     function _ctx(PoolInfo memory cand, address tIn, uint8 dIn1, uint8 dOt1)
         private view returns (QuoteCtx memory c)
     {
@@ -1432,8 +1633,9 @@ contract BlazePhoenixSolver {
         });
     }
 
-    /// @dev `n` context seats, none filled: a seat is a reference, and `_buildHop` writes every
-    ///      seat before it reads one, so no empty context is built to be thrown away.
+    /// @dev `n` context seats, none filled: a seat is a reference, and whoever asks for them (the
+    ///      scan `_v4Stops`, the replay in `_buildHop`) writes every seat that is read before it is
+    ///      read, so no empty context is built to be thrown away.
     function _seats(uint256 n) private pure returns (QuoteCtx[] memory xs) {
         assembly ("memory-safe") {
             xs := mload(0x40)

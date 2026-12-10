@@ -2,6 +2,7 @@
 pragma solidity 0.8.36;
 
 import {AdapterHarness} from "./AdapterHarness.sol";
+import {InfinityAdapterBase} from "../../src/adapters/InfinityAdapterBase.sol";
 import {MockERC20} from "../mocks/MockERC20.sol";
 import {BlazePhoenixGateWrapper} from "../../src/BlazePhoenixGate.sol";
 import {IInfinityCLPoolManager} from "../../src/adapters/BlazePhoenixAdapterInfinityCL.sol";
@@ -349,13 +350,13 @@ contract AdapterInfinityBinTest is AdapterHarness {
         bytes32 fid = _pool(address(hook2), 69, FEE);
         address wf = gate.create(address(t0), address(t1), KEY + 1, abi.encode(fid));
         assertEq(BlazePhoenixGateWrapper(wf).quoteCall(true, 1e18), 0, "the forged out is not a quote");
-        bytes memory forged = abi.encodeWithSelector(BlazePhoenixAdapterInfinityBin.QuoteOut.selector, uint256(1e30));
+        bytes memory forged = abi.encodeWithSelector(InfinityAdapterBase.QuoteOut.selector, uint256(1e30));
         bytes memory wrapped = abi.encodeWithSelector(
             MockInfBinPoolManager.WrappedError.selector, address(hook2), ForgingHook.beforeSwap.selector, forged,
             abi.encodePacked(MockInfBinPoolManager.HookCallFailed.selector)
         );
         vm.prank(wf);
-        vm.expectRevert(abi.encodeWithSelector(BlazePhoenixAdapterInfinityBin.QuoteSwapFailed.selector, wrapped));
+        vm.expectRevert(abi.encodeWithSelector(InfinityAdapterBase.QuoteSwapFailed.selector, wrapped));
         adapter.quoteCall(address(vault), fid, bytes32(0), true, 1e18);
     }
 
@@ -366,12 +367,12 @@ contract AdapterInfinityBinTest is AdapterHarness {
         bytes32 fid = _pool(address(hook2), 69, FEE);
         address wf = gate.create(address(t0), address(t1), KEY + 1, abi.encode(fid));
         bin.setRawHookRevert(true);
-        bytes memory forged = abi.encodeWithSelector(BlazePhoenixAdapterInfinityBin.QuoteOut.selector, uint256(1e30));
+        bytes memory forged = abi.encodeWithSelector(InfinityAdapterBase.QuoteOut.selector, uint256(1e30));
         vm.expectRevert(forged); // anti-vacuity: the venue's swap reverts with the bare 36 bytes
         bin.swap(_key(address(t0), address(t1), address(hook2), 69, FEE), true, -1e18, "");
         assertEq(BlazePhoenixGateWrapper(wf).quoteCall(true, 1e18), 0, "the forged out is not a quote");
         vm.prank(wf);
-        vm.expectRevert(abi.encodeWithSelector(BlazePhoenixAdapterInfinityBin.QuoteSwapFailed.selector, forged));
+        vm.expectRevert(abi.encodeWithSelector(InfinityAdapterBase.QuoteSwapFailed.selector, forged));
         adapter.quoteCall(address(vault), fid, bytes32(0), true, 1e18);
     }
 
@@ -519,6 +520,7 @@ contract AdapterInfinityBinTest is AdapterHarness {
         hub = new BlazePhoenixHub(address(this));
         hub.initialize(address(this), address(0xBEEF));
         hub.setRoles(address(this), address(this), address(this));
+        vm.mockCall(address(this), abi.encodeWithSignature("paused()"), abi.encode(false)); // the seated Router (this test) answers: live
         uint24[] memory fees = new uint24[](1);
         fees[0] = KEY;
         hub.addFactory(address(gate), BPC.KIND_EXTERNAL, 5, gate.WRAPPER_INIT_HASH(), fees, new int24[](0)); // 5: MODE_CREATE2_V3

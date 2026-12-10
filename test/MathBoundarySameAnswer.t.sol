@@ -64,7 +64,14 @@ pragma solidity 0.8.36;
 // three or more legs, the leg whose probe paid least is tried when another leg pays at least
 // that rate on average, and it leaves unless the split with it pays MIN_SPLIT_IMPROVEMENT_PPM
 // more than the split without it, where the Solver of 8938b6a kept every leg its weight gave a
-// share. The two Solvers part wherever a leg leaves, so every row is drawn where none does. A
+// share. The reference carries that rule, marked `CARRY G52 (48ff261)` in
+// test/ref/SolverRefPoda1027.sol: `_carryG52`, written from the rule, not copied from the
+// Solver's `_placed`. Until 2026-11-24 it did not, and every row was drawn where no leg leaves;
+// with `CARRY v4band 11-24` a book the contract measures above the base stays in both bands, and
+// the two Solvers parted on the row one short of half the mass (30k tA->tB): the Solver split
+// on two legs (57449894682215070230708), the reference settled on one
+// (55886878723263942318260). Carried, the rule is the same on both sides, so a row may now hold a
+// leg that leaves. Where the rows were drawn before: a
 // book at the market of depth d pays phi * d / (d + phi * a) a unit on an input a (phi = 1 - its
 // fee), so leg i's average reaches book j's probe rate iff s_i / d_i <= p / d_j, s_i the share
 // of leg i and p = amountIn / 100 the probe; the weights give each leg about amountIn * d_i / D,
@@ -76,6 +83,24 @@ pragma solidity 0.8.36;
 // the fixed row with a 0.05% book beside two 0.3% books the trial runs, and the leg it tries
 // pays for its place: the V2 book holds as much as the wide 0.3% book (a thousandth of it until
 // this rule), and the split without either puts near half the order on the other.
+//
+// THE WEIGHTS ARE THE DEPTHS (BlazePhoenixMath `_weights`, I-W, 2026-11-30) changes the split by
+// design: a leg's share is its depth over the sum of the depths, where the Solver of 8938b6a
+// floored each depth to 1/10 000 of the deepest survivor first. The two parted wherever a ratio
+// of depths is not exact on that scale: four of the fixed rows, on the shares alone (measured
+// 2026-11-30). The reference carries the rule, marked `CARRY W1 (6a5b546)` in
+// test/ref/SolverRefPoda1027.sol `_weights`, so it is the same on both sides and every row is
+// compared to the byte as before. What holds the new weights against the old ones is
+// test/ZzX1cV4BandFiel.t.sol (the L3 control) and the `l3-w1` mutant.
+//
+// A LEG CARRIES WHAT ITS WALK VERIFIED (BlazePhoenixSolver `_split`, 6137, 538f4f4) changes a plan
+// by design: a V4 leg whose deep walk stops with input left carries the input the walk spent,
+// where the Solver of 8938b6a handed it the whole share. The two parted on the narrow range of
+// `test_D10_SameAnswer_V4BooksVoteWithWhatTheyHold`: the same output, the leg's input and the
+// hop's lower by the same wei, from 09ef02e on (measured 2026-11-30). The reference carries the rule, marked
+// `CARRY 6137 (538f4f4)` in test/ref/SolverRefPoda1027.sol `_splitPoda1027`, so every row is
+// compared to the byte as before. What holds the cut against the whole share is
+// test/SplitGateHollowCeiling.t.sol and the `cp1-m1` mutant.
 
 import {Test} from "forge-std/Test.sol";
 import {VmSafe} from "forge-std/Vm.sol";

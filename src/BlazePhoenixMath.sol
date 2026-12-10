@@ -39,6 +39,7 @@ import {BlazePhoenixCore as BPC, PoolInfo} from "./BlazePhoenixCore.sol";
 interface IHubMath {
     function getSlot(bytes32 key) external view returns (uint256);
     function v4PoolManager() external view returns (address);
+    function discoverFor(address tA, address tB) external view returns (PoolInfo[] memory);
 }
 
 library BlazePhoenixMath {
@@ -50,7 +51,7 @@ library BlazePhoenixMath {
     ///
     ///         WHY A MEDIAN AND NOT THE BEST: the best venue's figure may itself be forged (a
     ///         thin pool with a stale price pretending to offer the world). To move a median an
-    ///         attacker has to move more than HALF of the depth mass, not one pool (the history
+    ///         attacker has to move at least HALF of the depth mass, not one pool (the history
     ///         of that claim is in `_depthWeightedMedian`).
     ///
     ///         WHY PRICES, NOT RATES. A probe measures the rate AFTER the venue's fee. The band on
@@ -184,12 +185,20 @@ library BlazePhoenixMath {
             // depths[] is getReserves (V2/Solidly) / getLiquidity (V3), which a
             // donation cannot move; V4 depth is its measured liquidity, capped for
             // the vote by what its book holds (`_heldShare`).
+            // The depths leave the vote as the masses of the split (EQ-READ): nothing between here
+            // and `_weights` reads a depth, the compaction only moves them.
             uint256 base = _depthWeightedMedian(prices, fe, depths, n, cands, tIn, hub, ord);
             // No-vote guard (devil's-advocate): where no live row carries a vote (every
             // live depth 0, or every vote muted to nothing) the weighted median has no row
             // to answer, and the base falls back to the plain median's row, which is live.
             if (base == NONE) base = ord[m / 2];
             kept = _inBand(prices, fe, n, base);   // the band itself: one producer (S2 check too)
+            // THE MEASURED RIVAL: a row the contract measures itself is never dropped from above
+            // (`_measuredAbove`). The upper edge still judges every row it cannot measure.
+            kept |= _measuredAbove(prices, n, base, cands, hub);
+            // THE WALKED RIVAL: a concentrated pool the edge would drop stays only on what the
+            // contract walked in its own book for the hop's amount (`_walkedAbove`).
+            kept |= _walkedAbove(kept, prices, rates[base], base, cands, tIn, hub, budget >> 8);
         }
 
         // Band filter reuses the cached probe rates — no second probe quote.
@@ -252,7 +261,8 @@ library BlazePhoenixMath {
         // own family; the measured case was a thin V4 taking ~49% of 25k USDC and costing ~31%
         // vs fair). And the raw-balance fallback vanished with them: it was a `balanceOf` anchor,
         // which the T2 doctrine forbids because a donation inflates it at no cost to the donor.
-        (psis, sumPsi) = _weights(cands, depths, balsOut, n);
+        // 2026-11-30: the global normalisation left too. A weight is the depth itself (`_weights`, I-W).
+        (psis, sumPsi) = _weights(cands, depths, balsOut, n, tIn, hub);
 
         // ─── FUNNEL CUT (the funnel is every non-dust row, see Solver._dropDust) ───
         // The funnel probed more venues than the leg budget allows; commit to
@@ -262,6 +272,7 @@ library BlazePhoenixMath {
         // The cut PERMUTES: the survivors it drops stay at [budget, nBand), and the gate below
         // still measures them (see the gate).
         nBand = n;
+        budget = uint8(budget);   // bits 8 up carried the hop's amount (`budgetAt`), read above
         if (n > budget) (n, sumPsi) = _cutByWeight(cands, psis, balsOut, rates, budget, n);
         sumPsi = _seatTheSplit(cands, psis, balsOut, rates, n, sumPsi);
     }
@@ -374,13 +385,21 @@ library BlazePhoenixMath {
     ///      S2: `bar` is the walk's ranking gate - `type(uint256).max` reads the sixteen-stretch
     ///      held (the vote as it always was), `0` the deep one (`_depthWeightedMedian`).
     function _heldShare(PoolInfo memory p, uint256 d, address tIn, uint256 bar, IHubMath hub)
-        private view returns (uint256)
+        private view returns (uint256, uint256)
     {
         address mgr = hub.v4PoolManager();
         bool zfo = p.token0 == tIn;
         (address c0, address c1) = BPC.v4LegCurrencies(p.kind, p.token0, p.token1, true);
         bytes32 pid = BPC.computeV4PoolId(c0, c1, p.fee, p.tickSpacing, p.hooks);
-        return BPC.v4HeldShare(mgr, pid, p.tickSpacing, zfo, d, bar);   // the scale itself: Core, inlined
+        return BPC.v4HeldVote(mgr, pid, p.tickSpacing, zfo, d, bar);   // the scale and the mass: Core, inlined
+    }
+
+    /// @dev A singleton book's mass in the split (EQ-W): `BPC.v4HeldMass` under the key
+    ///      `_heldShare` reads the book by. `_weights` is its one caller.
+    function _heldMass(PoolInfo memory p, uint256 d, address tIn, IHubMath hub) private view returns (uint256) {
+        (address c0, address c1) = BPC.v4LegCurrencies(p.kind, p.token0, p.token1, true);
+        return BPC.v4HeldMass(
+            hub.v4PoolManager(), BPC.computeV4PoolId(c0, c1, p.fee, p.tickSpacing, p.hooks), p.tickSpacing, p.token0 == tIn, d);
     }
 
     /// @dev THE DEPTH-WEIGHTED MEDIAN of the prices (MED). It answers the base of the band as a
@@ -399,7 +418,7 @@ library BlazePhoenixMath {
     ///
     ///      WHAT THIS RESTORES: exactly the property that comment claimed, and with the weights
     ///      that the T2 fix made unforgeable. To capture the base the attacker no longer needs
-    ///      to out-depth ONE pool and now needs more than HALF the depth mass of the whole
+    ///      to out-depth ONE pool and now needs at least HALF the depth mass of the whole
     ///      set. Breakdown point: 0 -> 50%.
     ///
     ///      WHY SUMMING MASS IS LEGITIMATE: the mass of a row is a count of tokenOut in ALL
@@ -425,6 +444,11 @@ library BlazePhoenixMath {
     ) private view returns (uint256 base)
     {
         uint256[] memory w = new uint256[](n);
+        // EQ-READ: `depths` leaves here as the mass of each row for the split (`_weights`): its
+        // depth, unless the vote's walk below raises it. The votes read the depths as they came:
+        // `dv` IS `depths` until a mass is written, and their copy from the first one on (a set
+        // where no book votes writes no mass and pays for no copy).
+        uint256[] memory dv = depths;
         uint256 cut;     // bit i: candidate i's sixteen-stretch vote is under its depth
         uint256 first;   // the median under the sixteen-stretch votes
         uint256 mute = _mutedVotes(prices, fe, n, cands, hub);
@@ -433,12 +457,21 @@ library BlazePhoenixMath {
         // contract closest to EIP-170.
         for (uint256 pass; ; ) {
             for (uint256 i; i < n; ) {
-                uint256 d = depths[i];
+                uint256 d = dv[i];
                 if (pass == 0
                     ? prices[i] > 0 && d > 1 && BPC.kindHas(cands[i].kind, BPC.A_CONC_SING)
                     : pass == 2 && cut & (1 << i) != 0)
                 {
-                    uint256 h = _heldShare(cands[i], d, tIn, pass == 0 ? type(uint256).max : 0, hub);
+                    uint256 h;
+                    assembly ("memory-safe") {
+                        if eq(dv, depths) {
+                            dv := mload(0x40)
+                            mcopy(dv, depths, shl(5, add(n, 1)))
+                            mstore(dv, n)
+                            mstore(0x40, add(dv, shl(5, add(n, 1))))
+                        }
+                    }
+                    (h, depths[i]) = _heldShare(cands[i], d, tIn, pass == 0 ? type(uint256).max : 0, hub);
                     if (h < d) cut |= 1 << i;
                     d = h;
                 }
@@ -503,9 +536,10 @@ library BlazePhoenixMath {
     ///      up, `BPC.universalProbe`'s `errOrder`). Both edges read e; the lower edge reads the
     ///      base's e_o in place of its e: impact only lowers a rate, so the base's fill of the whole
     ///      order may sit e_o under its price, and a row priced between the two is not dropped
-    ///      (ROUTEQ). e_o >= e, so the lower edge only widens. b >= n (no base) keeps nothing. n < 256: the
-    ///      funnel is bounded by the pair's table, sixteen registry slots, the wired rows' cells
-    ///      and four wrappers. One producer for the filter in `_select` and for the S2 check
+    ///      (ROUTEQ). e_o >= e, so the lower edge only widens. b >= n (no base) keeps nothing. n < 256 is not
+    ///      checked here: the funnel is bounded by the pair's table (the fee tiers the admin's
+    ///      factory list sets, not capped by `addFactory`), sixteen registry slots, the wired rows'
+    ///      cells and four wrappers. One producer for the filter in `_select` and for the S2 check
     ///      above. Every product rounds down, which only widens the band: rounding never drops an
     ///      honest row.
     function _inBand(uint256[] memory prices, uint256[] memory fe, uint256 n, uint256 b)
@@ -535,6 +569,129 @@ library BlazePhoenixMath {
             }
             unchecked { ++i; }
         }
+    }
+
+    /// @dev THE MEASURED RIVAL (bit i set = row i is priced above the base `b` and its figure is
+    ///      measured). The band's upper edge drops a row on one hypothesis: it promises more than
+    ///      it pays. The base that judges it is elected by mass held on the selling side alone,
+    ///      and that mass only witnesses a LOWER bound on the price (it would be bought out if it
+    ///      sold too cheap); nothing the base holds is lost when the claim "this row lies upward"
+    ///      is false. A one-sided book parked far under the market therefore bought the base for
+    ///      capital it never risked, and the honest pair above it was dropped: the order filled
+    ///      at the parked price (test/V4BandMeasuredRival.t.sol, red at 6e5067b).
+    ///      For a row the contract quotes itself from state held by attested code the hypothesis
+    ///      can hold only in a term the quote still models, whatever the base is: a reserve-shaped
+    ///      pair a registered factory vouches for (`active`, the Solver's rewrite) or the curated
+    ///      tier wrote (tier 0), quoted from its reserves; a singleton book with no hook, walked
+    ///      in the PoolManager. For a pair that term is the fee, and it cannot become a short
+    ///      fill. PAYMENT: at execution the Router asks the pair for the amount the same formula
+    ///      gives, and the pair pays it whole or reverts on its own invariant
+    ///      (`BlazePhoenixRouter._execPairAmt`): a reserves row never fills under its promise.
+    ///      FEE: a V2 pair's fee is not read from the pair, it is the row's (`effV2Fee`: 30 bps on
+    ///      a registry row, the factory row's declared fee on a row only discovery found). A pair
+    ///      that charges more than its row says promises more than it pays, and the swap reverts:
+    ///      the order loses that route, never part of its fill (docs/KNOWN_ISSUES.md).
+    ///      CURVE: that holds only for a pair on the row's curve. A pair that states a stable curve
+    ///      (`BPC.statesStableCurve`) pays on another one: Camelot's stable pair 0x5201f648 was
+    ///      quoted x*y=k at 2.2x the base, kept, and reverted on its K. The edge judges it.
+    ///      Such a row stays, and the split's gate (`BlazePhoenixSolver._buildHop`,
+    ///      MR-R1) quotes every survivor at the whole order, so the best measured row is the hop's
+    ///      floor. The attestation is read at the source, not from `_mutedVotes`' answer: that
+    ///      mask is cleared when nobody may vote. A row the contract only models (a concentrated
+    ///      pool, a delegated adapter, a hooked book, an unvouched pair) is still judged by the
+    ///      edge. Rows under the base are not touched: the lower edge is bonded by the base's mass.
+    ///      A concentrated pool is not measured by this read: its single-range rate is a model,
+    ///      and it joins only through `_walkedAbove`, on the walk of its own book (X1c L1).
+    ///      DATA, not a branch (I13): a family joins by its attribute bit once its rate is walked.
+    function _measuredAbove(uint256[] memory prices, uint256 n, uint256 b, PoolInfo[] memory cands, IHubMath hub)
+        private view returns (uint256 over)
+    {
+        uint256 pb = prices[b];
+        for (uint256 i; i < n; ) {
+            if (prices[i] > pb) {
+                PoolInfo memory p = cands[i];
+                // A pair that states a stable curve is not on the row's formula: the edge judges it.
+                if (BPC.kindHas(p.kind, BPC.A_RESERVES) && !BPC.statesStableCurve(p.pool)
+                    ? p.active || BPC.decodeTier(hub.getSlot(BPC.pairKey(p.pool, p.token0, p.token1))) == 0
+                        || _vouched(hub, p)
+                    : BPC.kindHas(p.kind, BPC.A_CONC_SING) && p.hooks == address(0)) over |= 1 << i;
+            }
+            unchecked { ++i; }
+        }
+    }
+
+    /// @dev THE WALKED RIVAL (X1c L1, 2026-12-10). For every concentrated pool i (A_CONC_POOL) of
+    ///      every hop (tIn, tOut, a) with base b:
+    ///        stays(i) <=> p_i > p_b, the edge dropped i, attested(i), W_i(a) ended,
+    ///                     W_i(a) * 1e18 / a > r_b, and answers(i)
+    ///      W_i(a) is what the walk of the pool's own BOOK pays for the hop's whole amount: the
+    ///      producer of the Solver's promise and of the Router's in-frame figure
+    ///      (`BPC.v3PaysOnBudget`), asked another question, on V3_PAY_READS reads of its own and
+    ///      with no cap. It is a price, read off the ticks, and not the pool's balance: a book
+    ///      may say more than the pool holds. What a leg is promised is bounded by the balance
+    ///      elsewhere, in the promise (`BlazePhoenixSolver._capacity`), never here.
+    ///      r_b is the base's rate at the probe, the most the base
+    ///      pays the order. The pool's single-range rate is a model, so the attestation of a
+    ///      reserves row alone never kept it (a parked base then dropped the honest pool, and the
+    ///      order filled at the parked price: test/ZzX1cV4BandFiel.t.sol, red at d68ab45). The
+    ///      walk is the measure: a pool with no book, or one whose book the reads do not finish,
+    ///      is not measured and the edge judges it as before.
+    ///      ANSWERS (`BPC.v3BookAnswers`, decision #112): the walk reads a `tickBitmap` or a
+    ///      `ticks` the pool does not answer as zero, so a pool with a price and no such getter
+    ///      ends on the single-range model, the very figure this rule does not trust. Such a pool
+    ///      is not measured either: asked last, of a pool the rest of the rule would keep.
+    ///      ENDED, read off the walk's own answer: with no cap a book that does not answer says
+    ///      max, and a walk the reads cut returns none left (its five opening reads leave seven
+    ///      stretches, under V4_WALK_MAX_STEPS, so the stretch cut never comes first). A walk
+    ///      that ends on its last read counts as cut: absent is not measured.
+    ///      ATTESTED FIRST: a walk's cost is the venue's choice (GAS_CAP a read), so only code a
+    ///      registered factory or the curated tier vouches for is walked, the attestation of
+    ///      `_measuredAbove`. a == 0 is "not stated" (`budgetAt`): nothing is walked.
+    ///      STATED IS THE PRODUCER'S DOMAIN: W_i answers for a <= BPC.V3_PAY_MAX_IN and may revert
+    ///      past it, so an amount past it is not stated either. The edge judges the hop as it does
+    ///      with no amount, and `select` answers ([L1-m]: at 2^248 - 1 the walk's panic 0x11 was
+    ///      `select`'s, test/WalkedRivalSelectUnit.t.sol).
+    function _walkedAbove(
+        uint256 kept, uint256[] memory prices, uint256 rb, uint256 b, PoolInfo[] memory cands, address tIn,
+        IHubMath hub, uint256 a
+    ) private view returns (uint256 over) {
+        if (a > BPC.V3_PAY_MAX_IN) return 0;   // past the walk's domain: not stated
+        uint256 pb = prices[b];
+        for (uint256 i; i < prices.length; ) {
+            PoolInfo memory p = cands[i];
+            if (a != 0 && prices[i] > pb && (kept >> i) & 1 == 0 && BPC.kindHas(p.kind, BPC.A_CONC_POOL)
+                && (p.active || BPC.decodeTier(hub.getSlot(BPC.pairKey(p.pool, p.token0, p.token1))) == 0
+                    || _vouched(hub, p))) {
+                (uint256 w, uint256 left) =
+                    BPC.v3PaysOnBudget(p.pool, a, p.token0 == tIn, type(uint256).max, BPC.V3_PAY_READS);
+                if (left != 0 && w != type(uint256).max && BPC.mulDiv(w, 1e18, a) > rb
+                    && BPC.v3BookAnswers(p.pool)) over |= 1 << i;
+            }
+            unchecked { ++i; }
+        }
+    }
+
+    /// @dev `select`'s `budget` word, the one producer: bits 0-7 the hop's leg budget, bits 8 up
+    ///      the hop's amountIn. An amount that does not fit the word is not stated (0), never
+    ///      its low bits: a walk of less than the order would end where the order's does not.
+    function budgetAt(uint8 budget, uint256 amountIn) internal pure returns (uint256) {
+        return amountIn >> 248 == 0 ? amountIn << 8 | budget : budget;
+    }
+
+    /// @dev ABSENT IS NOT ZERO. `active` is the Solver's rewrite of one sweep's answer, and a fresh
+    ///      registry skips that sweep (`BlazePhoenixSolver._registryFresh`): the bit then reads
+    ///      false for a pair a registered factory derives, and the edge dropped it for a parked
+    ///      base (test/ZzX1cV4BandFiel.t.sol, L3). The question goes to its one producer,
+    ///      `discoverFor` (the Hub's swap door asks it the same way, `_derivedByFactory`), and only
+    ///      for a reserves row above the base that neither the sweep nor the curated tier vouched
+    ///      for. A pair no factory derives stays judged by the edge (bounty #85).
+    function _vouched(IHubMath hub, PoolInfo memory p) private view returns (bool) {
+        PoolInfo[] memory hits = hub.discoverFor(p.token0, p.token1);
+        for (uint256 i; i < hits.length; ) {
+            if (hits[i].pool == p.pool) return true;
+            unchecked { ++i; }
+        }
+        return false;
     }
 
     /// @dev (1 - f)(1 - e) in WAD, rounded down: f a fee in pips under 1e6, e a bound in WAD
@@ -632,21 +789,50 @@ library BlazePhoenixMath {
     ///          being the only one of its kind: it now compares with ALL, not just its family).
     ///
     ///      What leaves with them: `_famOf`, the `maxByFam` array, the packed `st` predicate and
-    ///      the branch. What stays is one normalization, with no modes.
+    ///      the branch. What stayed was one normalization, with no modes.
+    ///
+    ///      (3) THE NORMALIZATION ITSELF, 2026-11-30 (I-W). A weight was depth[i] * 10_000 / mx,
+    ///          floored: the deepest survivor set the scale, and a row can leave after it is
+    ///          weighed (`BlazePhoenixSolver._placed`, the funnel cut). The rows that stayed
+    ///          kept weights already truncated against a maximum that carried nothing.
+    ///          MEASURED (test/ZzX1cV4BandFiel.t.sol, the L3 control): a pair ten times deeper
+    ///          than two others took 66.67% where the twin without that row gives it 83.4%,
+    ///          up to 3.46% of the output. The weights are now the depths themselves: a share
+    ///          is depth[i] over the sum, and a row that leaves takes its own weight and
+    ///          nothing else, so weighing and leaving commute.
+    ///
+    ///      (4) THE WEIGHT IS THE MASS THE FUNNEL JUDGED (EQ-W, 2026-12-09). The ten-thousandths
+    ///          also floored every share at 1 / 10_000 of the deepest, and that floor was all that
+    ///          fed a singleton book the funnel seats for what it HOLDS (`Solver._dropDust`:
+    ///          max(declared, held)) while its depth here was the declared side of a thin
+    ///          current tick. With (3) its share rounded to nothing and the book left the plan
+    ///          (test/FunnelReadsTheBookBeforeDropping.t.sol, red since 6a5b546). A singleton
+    ///          row now weighs max(declared, held) too, read by the funnel's own walk on the
+    ///          funnel's own horizon (`BPC.v4HeldMass`): seated and fed on one reading. Every
+    ///          other family's depth is already the mass it holds (`_buildHop`'s cap). The mass
+    ///          is the row's own, so weighing and leaving still commute, and it is raised here,
+    ///          past the band: the median's vote reads the declared side, as it did.
     function _weights(
-        PoolInfo[] memory cands, uint256[] memory depth, uint256[] memory bals, uint256 n
-    ) private pure returns (uint256[] memory psis, uint256 sumPsi) {
-        cands; bals;   // kept in the signature: the caller passes them in lockstep with psis
+        PoolInfo[] memory cands, uint256[] memory depth, uint256[] memory bals, uint256 n, address tIn, IHubMath hub
+    ) private view returns (uint256[] memory psis, uint256 sumPsi) {
+        bals;   // kept in the signature: the caller passes it in lockstep with psis
         psis = new uint256[](n);
         uint256 mx;
         for (uint256 i; i < n; ) {
+            // EQ-READ: a book the vote walked (depth above 1) arrives with its mass, never under its
+            // depth. A book of depth 1 has no vote to lower and was not walked: its mass is read here.
+            if (depth[i] == 1 && BPC.kindHas(cands[i].kind, BPC.A_CONC_SING)) depth[i] = _heldMass(cands[i], depth[i], tIn, hub);
             if (depth[i] > mx) mx = depth[i];
             unchecked { ++i; }
         }
+        // `s` is zero for any depth a pool can hold. It only keeps the sum inside the word:
+        // every weight is at most max / n. (n >= 2: a lone survivor is never weighed.)
+        uint256 s;
+        while ((mx >> s) > type(uint256).max / n) { unchecked { ++s; } }
         for (uint256 i; i < n; ) {
-            // `mx == 0` only happens if NO candidate reported depth: then everyone gets weight 1
-            // and the split is uniform, the only honest thing to do without a measurement.
-            uint256 w = mx == 0 ? 1 : BPC.mulDiv(depth[i], 10_000, mx);
+            // A row that reported no depth takes the floor below. If NO row reported one,
+            // the split is uniform, the only honest thing to do without a measurement.
+            uint256 w = depth[i] >> s;
             if (w == 0) w = 1;   // non-zero but tiny depth does not vanish from the split
             psis[i] = w;
             sumPsi += w;

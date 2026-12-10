@@ -26,14 +26,27 @@ pragma solidity 0.8.36;
 //    (3) a LARGE parked balance on the pseudo-address: still ignored — a V4
 //        pseudo-address balance is never custody, whatever its size.
 //
+//  RESEATED 2026-12-10 (the three tests were red from 09ef02e to 1f3805b, all on
+//  "the honest deep pool must carry the route"): a hook-free singleton book above
+//  the base is a row the contract measures and it stays whatever the base is
+//  (BlazePhoenixMath._measuredAbove), so on a hook-free pair of books the plan's
+//  venue stopped showing where the base sits. The three tests keep every
+//  assertion, number and message with the thin book behind a LISTED HOOK: a row
+//  the contract only models, which the band's upper edge still judges.
+//  HardeningV3_AnchorDustMeasuredTest (below) states what holds for the hook-free
+//  book, on a PoolManager mock that settles swaps: it stays and the order is paid
+//  more than the deep book alone pays, and the BP-18 invariant itself - the plan
+//  is the same to the byte whatever is parked on a pseudo-address.
+//
 //  forge test --match-contract HardeningV3_AnchorDust -vv
 // =============================================================================
 
-import {Test} from "forge-std/Test.sol";
+import {Test, console2} from "forge-std/Test.sol";
 import {BlazePhoenixHub} from "../src/BlazePhoenixHub.sol";
 import {BlazePhoenixSolver} from "../src/BlazePhoenixSolver.sol";
 import {BlazePhoenixCore as BPC, Leg, RoutePlan} from "../src/BlazePhoenixCore.sol";
 import {MockERC20} from "./mocks/MockERC20.sol";
+import {MockV4TickManager} from "./mocks/MockV4TickManager.sol";
 
 /// @dev Minimal V4 PoolManager stand-in for the Solver's VIEW path: only the
 ///      extsload single-slot read the quote engine uses (v4SqrtAndLiq). No
@@ -66,6 +79,10 @@ contract HardeningV3_AnchorDustTest is Test {
     uint24  constant FEE_STALE = 500;
     int24   constant TS_STALE  = 10;
     uint128 constant LIQ_STALE = 1e21;
+    /// A listed hook whose address bits enter no swap callback and alter no delta (bit 12,
+    /// after-initialize). Codeless: its live codehash is zero and the pin records zero. Behind
+    /// it the thin book is a row the contract models, so the upper edge judges it.
+    address constant HOOK = address(uint160(0x1000));
 
     bytes32 pidHonest;
     bytes32 pidStale;
@@ -84,14 +101,15 @@ contract HardeningV3_AnchorDustTest is Test {
         MockERC20 b = new MockERC20("B", "B");
         (tokenIn, tokenOut) = address(a) < address(b) ? (a, b) : (b, a);
 
-        // Register the V4-ONLY candidate set (hookless, ERC20/ERC20).
+        // Register the V4-ONLY candidate set (ERC20/ERC20; the thin book behind the listed hook).
         hub.addV4(address(tokenIn), address(tokenOut), FEE_HONEST, TS_HONEST, address(0));
-        hub.addV4(address(tokenIn), address(tokenOut), FEE_STALE, TS_STALE, address(0));
+        hub.allowHook(HOOK, true);
+        hub.addV4(address(tokenIn), address(tokenOut), FEE_STALE, TS_STALE, HOOK);
 
         pidHonest = BPC.computeV4PoolId(
             address(tokenIn), address(tokenOut), FEE_HONEST, TS_HONEST, address(0));
         pidStale = BPC.computeV4PoolId(
-            address(tokenIn), address(tokenOut), FEE_STALE, TS_STALE, address(0));
+            address(tokenIn), address(tokenOut), FEE_STALE, TS_STALE, HOOK);
         poolHonest = address(uint160(uint256(pidHonest)));
         poolStale  = address(uint160(uint256(pidStale)));
 
@@ -186,5 +204,115 @@ contract HardeningV3_AnchorDustTest is Test {
         RoutePlan memory plan = solver.findBestRoutePlan(
             address(tokenIn), address(tokenOut), AMOUNT_IN);
         _assertHonestVenueWins(plan);
+    }
+}
+
+/// @notice The measured twins of the suite above (2026-12-10). The same two books with NO hook,
+///         on a PoolManager mock that holds positions and settles swaps: the thin book at ~4x is
+///         then a book that PAYS ~4x, a row the contract measures, and it stays above any base
+///         (`BlazePhoenixMath._measuredAbove`). What the order is paid is the mock's `specSwap`,
+///         the walk its `swap` settles - never the Solver's own producer.
+///         BP-18 as an identity, for every singleton book p and every balance b parked on its
+///         pseudo-address: plan(state) == plan(state + b on p), byte for byte. Held at 0, 1 wei
+///         and 1e24, on either book, at an order one book fills and at an order that needs both.
+contract HardeningV3_AnchorDustMeasuredTest is Test {
+    MockV4TickManager mgr;
+    BlazePhoenixHub hub;
+    BlazePhoenixSolver solver;
+    address t0;
+    address t1;
+
+    uint24 constant FEE_DEEP = 3000;
+    int24 constant TS_DEEP = 60;
+    uint128 constant LIQ_DEEP = 1e24;
+    uint24 constant FEE_THIN = 500;
+    int24 constant TS_THIN = 10;
+    uint128 constant LIQ_THIN = 1e21;
+    int24 constant TICK_THIN = 13860;   // 1.0001^13860 = 3.9986: the ~4x book
+    uint256 constant AMOUNT_IN = 10e18;
+
+    bytes32 pidDeep;
+    bytes32 pidThin;
+
+    function setUp() public {
+        mgr = new MockV4TickManager();
+        hub = new BlazePhoenixHub(address(this));
+        hub.initialize(address(this), address(mgr));
+        solver = new BlazePhoenixSolver(address(hub), address(0));
+        MockERC20 a = new MockERC20("A", "A");
+        MockERC20 b = new MockERC20("B", "B");
+        (t0, t1) = address(a) < address(b) ? (address(a), address(b)) : (address(b), address(a));
+        MockERC20(t0).mint(address(mgr), 1e30);
+        MockERC20(t1).mint(address(mgr), 1e30);
+
+        pidDeep = BPC.computeV4PoolId(t0, t1, FEE_DEEP, TS_DEEP, address(0));
+        pidThin = BPC.computeV4PoolId(t0, t1, FEE_THIN, TS_THIN, address(0));
+        mgr.initialize(pidDeep, mgr.sqrtAt(0), 0, FEE_DEEP);
+        mgr.addPosition(pidDeep, -887220, 887220, TS_DEEP, LIQ_DEEP);
+        mgr.initialize(pidThin, mgr.sqrtAt(TICK_THIN), TICK_THIN, FEE_THIN);
+        mgr.addPosition(pidThin, -887270, 887270, TS_THIN, LIQ_THIN);
+        hub.addV4(t0, t1, FEE_DEEP, TS_DEEP, address(0));
+        hub.addV4(t0, t1, FEE_THIN, TS_THIN, address(0));
+    }
+
+    function _pseudo(bytes32 pid) internal pure returns (address) {
+        return address(uint160(uint256(pid)));
+    }
+
+    /// What the books pay for what the plan sends each, by the mock's `specSwap`; every leg
+    /// promises no more than its book pays.
+    function _paid(RoutePlan memory plan) internal view returns (uint256 got, uint256 thinIn) {
+        for (uint256 l; l < plan.best.hops[0].legs.length; l++) {
+            Leg memory lg = plan.best.hops[0].legs[l];
+            bool thin = lg.pool == _pseudo(pidThin);
+            (, uint256 o, , , ) = thin
+                ? mgr.specSwap(pidThin, lg.amountIn, FEE_THIN, TS_THIN, true)
+                : mgr.specSwap(pidDeep, lg.amountIn, FEE_DEEP, TS_DEEP, true);
+            assertLe(lg.expectedOut, o, "the leg promises no more than the book pays");
+            got += o;
+            if (thin) thinIn += lg.amountIn;
+        }
+    }
+
+    /// The hook-free book above the base stays, and the order is paid more than the deep book
+    /// alone pays. Red when the measured row is judged by the upper edge again
+    /// (`kept |= _measuredAbove` deleted): the order fills on the deep book alone.
+    function test_AMeasuredBookAboveTheBase_StaysAndPaysTheOrderMoreThanTheDeepBookAlone() public view {
+        (, uint256 deepAlone, , , ) = mgr.specSwap(pidDeep, AMOUNT_IN, FEE_DEEP, TS_DEEP, true);
+        RoutePlan memory plan = solver.findBestRoutePlan(t0, t1, AMOUNT_IN);
+        assertEq(plan.best.hops.length, 1, "direct one-hop route expected");
+        (uint256 got, uint256 thinIn) = _paid(plan);
+        console2.log(string.concat("c37\tpaid\tdeep_alone\tplan_paid\tthin_in\tpromise\t", vm.toString(deepAlone), "\t",
+            vm.toString(got), "\t", vm.toString(thinIn), "\t", vm.toString(plan.best.totalOut)));
+        assertGt(thinIn, 0, "the measured book above the base was dropped");
+        assertGt(got, deepAlone, "the order was paid no more than the deep book alone pays");
+        assertLe(plan.best.totalOut, got, "the plan promises no more than the books pay");
+    }
+
+    function _hash(uint256 amt) internal view returns (bytes32) {
+        return keccak256(abi.encode(solver.findBestRoutePlan(t0, t1, amt).best));
+    }
+
+    /// BP-18, the invariant itself, on measured rows. BIG is three times the input that walks
+    /// the thin book from its price down to the deep book's, L * (1/sqrtP_deep - 1/sqrtP_thin):
+    /// an order the thin book cannot fill alone, so the plan shows where the base sits (the
+    /// fixture line asserts both books are fed). Red when a balance on a pseudo-address is read
+    /// as the book's mass again (the BP-18 mutant): the base moves onto the parked book.
+    function test_BP18_ThePlanIsTheSameToTheByte_WhateverIsParkedOnAPseudoAddress() public {
+        uint256 big = 3 * (BPC.mulDiv(LIQ_THIN, 1 << 96, mgr.sqrtAt(0)) - BPC.mulDiv(LIQ_THIN, 1 << 96, mgr.sqrtAt(TICK_THIN)));
+        RoutePlan memory pBig = solver.findBestRoutePlan(t0, t1, big);
+        assertEq(pBig.best.hops[0].legs.length, 2, "fixture: the large order feeds both books");
+        bytes32 hSmall = _hash(AMOUNT_IN);
+        bytes32 hBig = _hash(big);
+
+        bytes32[2] memory pids = [pidThin, pidDeep];
+        uint256[2] memory parked = [uint256(1), 1e24];
+        for (uint256 i; i < 2; i++) {
+            for (uint256 j; j < 2; j++) {
+                MockERC20(t1).mint(_pseudo(pids[i]), parked[j]);
+                assertEq(_hash(AMOUNT_IN), hSmall, "a balance parked on a pseudo-address moved the plan");
+                assertEq(_hash(big), hBig, "a balance parked on a pseudo-address moved the large plan");
+            }
+        }
     }
 }

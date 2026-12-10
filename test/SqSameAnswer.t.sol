@@ -28,7 +28,11 @@ pragma solidity 0.8.36;
 // marked `CARRY MAT-01`), a row measured by the tokenOut it can pay (`BPC.hopMass18`, 0 for a
 // pair that does not hold what it declares) instead of the registry's short declared side. Its
 // mutant: [morf-SQ2-22] (cb1d7d9's read put back), red on
-// `test_Sq_SameAnswer_BooksDeclaringMoreThanTheyHold` and on the invariant.
+// `test_Sq_SameAnswer_BooksDeclaringMoreThanTheyHold` and on the invariant. Also carried: X1c
+// L1's walked rival (057ae47, marked `CARRY X1c L1`), the hop's amount stated to the band so a
+// concentrated pool above the upper edge is judged on the walk of its own book. Its mutant:
+// [morf-SQ2-27] (the reference states no amount), red on
+// `test_Sq_SameAnswer_AWalkedBookAboveTheEdge` and on the invariant.
 //
 // RED BEFORE THE CHANGE (cb1d7d9): the two counting rows, `test_Sq_OneHoldingsReadPerCandidate`
 // and `test_Sq_OneManagerReadPerSingletonCandidate` - the Solver of cb1d7d9 reads the holdings
@@ -45,7 +49,7 @@ import {VmSafe} from "forge-std/Vm.sol";
 import {BlazePhoenixHub} from "../src/BlazePhoenixHub.sol";
 import {BlazePhoenixSolver} from "../src/BlazePhoenixSolver.sol";
 import {BlazePhoenixMath} from "../src/BlazePhoenixMath.sol";
-import {BlazePhoenixCore as BPC, RoutePlan} from "../src/BlazePhoenixCore.sol";
+import {BlazePhoenixCore as BPC, RoutePlan, Hop} from "../src/BlazePhoenixCore.sol";
 import {SolverRefCb1d7d9} from "./morf/SolverRefCb1d7d9.sol";
 import {Frame4007} from "./ref/Frame4007.sol";
 import {MockERC20} from "./mocks/MockERC20.sol";
@@ -85,6 +89,8 @@ abstract contract SqFixture is Test {
 
     /// Mirrors `BlazePhoenixCore.SOLVE_GAS`, the budget the automatic door hands a solve.
     uint256 constant SOLVE_GAS = 14_700_000;
+    /// A world of `testFuzz_Sq_SameAnswer` whose second way the reference cannot finish in SOLVE_GAS.
+    uint256 constant PAST_THE_BUDGET = 3137788183778075303764596687600176456188498962193150576675087075;
     uint160 constant SP = uint160(1 << 96);   // price 1, tick 0
     uint128 constant L = 1_000e18;
     int24 constant TS = 60;
@@ -205,19 +211,36 @@ abstract contract SqFixture is Test {
 
     // ─── the comparison ──────────────────────────────────────────────────────
 
-    /// Both Solvers on the same call with the same gas: the same success and the same bytes.
-    function _same(address a, address b, uint256 amt, uint256 g, bool cold)
-        internal returns (bool ok, bytes memory out, uint256 gasNew, uint256 gasRef)
+    /// The Solver's word under `g`, and the reference's. The reference's word is what it says, not
+    /// what `g` let it say: when it fails under `g` and answers with all the gas, that answer is
+    /// its word, and the Solver owes those bytes inside `g`. (The reference costs up to 2.2x the
+    /// Solver and the door's budget is sized for the Solver.) A reference that fails with all the
+    /// gas too keeps the word it gave under `g`. Mutants: [morf-SQ2-28], [morf-SQ2-29].
+    function _words(address a, address b, uint256 amt, uint256 g, bool cold)
+        internal returns (bool okN, bytes memory rN, bool okR, bytes memory rR, uint256 gasNew, uint256 gasRef)
     {
         bytes memory q = abi.encodeCall(BlazePhoenixSolver.findBestRoutePlan, (a, b, amt));
         if (cold) _cool();
         uint256 g0 = gasleft();
-        (bool okN, bytes memory rN) = address(solver).staticcall{gas: g}(q);
+        (okN, rN) = address(solver).staticcall{gas: g}(q);
         gasNew = g0 - gasleft();
         if (cold) _cool();
         g0 = gasleft();
-        (bool okR, bytes memory rR) = address(ref).staticcall{gas: g}(q);
+        (okR, rR) = address(ref).staticcall{gas: g}(q);
         gasRef = g0 - gasleft();
+        if (!okR && gasleft() > g) {
+            if (cold) _cool();
+            (bool okAll, bytes memory rAll) = address(ref).staticcall(q);
+            if (okAll) (okR, rR) = (okAll, rAll);
+        }
+    }
+
+    /// Both Solvers on the same call with the same gas: the same success and the same bytes.
+    function _same(address a, address b, uint256 amt, uint256 g, bool cold)
+        internal returns (bool ok, bytes memory out, uint256 gasNew, uint256 gasRef)
+    {
+        bool okN; bytes memory rN; bool okR; bytes memory rR;
+        (okN, rN, okR, rR, gasNew, gasRef) = _words(a, b, amt, g, cold);
         assertEq(okN, okR, "SQ2: one Solver answered and the other refused");
         // 4007: the floor is attested on the net output since 2026-11-11; the reference's is read
         // in that frame (test/ref/Frame4007.sol), every other field to the byte.
@@ -313,6 +336,24 @@ contract SqSameAnswerTest is SqFixture {
         assertGt(probes, 0, "precondition: the book is probed");
         assertEq(wasProbes, probes, "precondition: both Solvers build the hop as often");
         assertEq(was - now_, 2 * probes, "SQ2: the singleton candidate's context is built once per build, not at three quotes");
+    }
+
+    /// A singleton book alone on its pair: no probe pass runs, the hop is that book's single. The
+    /// scan that walked the book for the hop (`_v4Stops`) built its context and asked the Hub
+    /// for the manager in it; the build quotes the book in that context and asks nothing. The
+    /// Solver of cb1d7d9 has no scan and builds the one context in its build, so the two ask as
+    /// often. Red at a35eac6: the scan and the build each built one (2 != 1).
+    function test_Sq_OneManagerReadForALoneSingletonCandidate() public {
+        address book = _v4On(tA, tB, 3000, 60, 0, -887220, 887220, 2e24);
+        RoutePlan memory plan = _row("a lone singleton book", tA, tB, 9e21);
+        assertEq(plan.best.hops[0].legs.length, 1, "precondition: the hop is the book alone");
+        (, uint256 was, uint256 wasProbes) = _asks(address(ref), tA, tB, 9e21, tB, book);
+        (, uint256 now_, uint256 probes) = _asks(address(solver), tA, tB, 9e21, tB, book);
+        emit log_named_uint("  manager reads, cb1d7d9", was);
+        emit log_named_uint("  manager reads, now", now_);
+        assertEq(wasProbes + probes, 0, "precondition: a lone candidate is not probed");
+        assertGt(was, 0, "precondition: the book is quoted");
+        assertEq(now_, was, "SQ2: a lone singleton candidate's context is built once, by the scan that walked it");
     }
 
     // ─── fixed rows: the same bytes ──────────────────────────────────────────
@@ -500,10 +541,40 @@ contract SqSameAnswerTest is SqFixture {
         testFuzz_Sq_SameAnswer(116847);
     }
 
+    /// The fuzz's seed below: 7e27 over six direct books and two bridges. The reference needs
+    /// 13.56M gas for the second way and runs out inside the door's budget; the Solver answers in
+    /// 6.07M. Red on 9610a31, where the budget row read the reference's empty revert as its word.
+    function test_Sq_SameAnswer_AReferencePastTheDoorsBudgetIsHeldToItsFullGasWord() public {
+        testFuzz_Sq_SameAnswer(PAST_THE_BUDGET);
+    }
+
+    /// The budget row's own row, in that world. Under half the gas the Solver itself needs,
+    /// neither Solver finishes, and the reference's word is still its answer with all the gas:
+    /// the row parts, an answer against a refusal. A budget the reference does not fit excuses
+    /// nothing. Red with the reference's empty revert read as its word ([morf-SQ2-28]) and with
+    /// the Solver measured against itself ([morf-SQ2-29]).
+    function test_Sq_SameAnswer_ABudgetNeitherFitsDoesNotExcuseTheSolver() public {
+        uint256 amt = _drawn(PAST_THE_BUDGET);
+        (bool ok, bytes memory out, uint256 gN, ) = _same(tB, tA, amt, gasleft(), true);
+        assertTrue(ok, "precondition: the row has a route");
+        (bool okN, bytes memory rN, bool okR, bytes memory rR, , ) = _words(tB, tA, amt, gN / 2, true);
+        assertFalse(okN, "precondition: half its own cost does not carry the Solver");
+        assertEq(rN.length, 0, "precondition: it ran out, it did not refuse");
+        assertTrue(okR, "the reference's word is its answer with all the gas, whatever the budget");
+        assertEq(out, Frame4007.carry(hub, out, rR), "and it is the bytes the Solver gives with all the gas");
+    }
+
     /// Up to six books on the direct pair and up to two bridges with up to three books on each
     /// stage, every kind, forged and honest holdings, from one wei to 9e27: both Solvers give
     /// the same bytes, both ways, cold and warm, with all the gas and at the door's budget.
     function testFuzz_Sq_SameAnswer(uint256 seed) public {
+        uint256 amt = _drawn(seed);
+        _sameEveryWay(tA, tB, amt);
+        _sameEveryWay(tB, tA, amt);
+    }
+
+    /// The world `seed` draws, and its order's size.
+    function _drawn(uint256 seed) internal returns (uint256 amt) {
         uint256 nDirect = seed % 7;
         for (uint256 i; i < nDirect; ++i) _book(tA, tB, _w(seed, i));
         uint256 nb = (seed >> 8) % 3;
@@ -516,9 +587,7 @@ contract SqSameAnswerTest is SqFixture {
             }
             for (uint256 j; j < i; ++j) if (_w(seed, 300 + 10 * i + j) % 2 == 0) _book(bridges[j], bridges[i], _w(seed, 400 + 10 * i + j));
         }
-        uint256 amt = (1 + (seed >> 16) % 9) * 10 ** ((seed >> 24) % 28);
-        _sameEveryWay(tA, tB, amt);
-        _sameEveryWay(tB, tA, amt);
+        amt = (1 + (seed >> 16) % 9) * 10 ** ((seed >> 24) % 28);
     }
 
     /// The edge of the holdings, drawn: a forged reserve book whose holdings stand within a few
@@ -617,6 +686,34 @@ contract SqSameAnswerInvariantTest is SqFixture {
         this.actAddBook(2641308033820279617402069386579361141392675241628117186487432747035196326624);
         this.actDeclare(285518951, 0, 3940955466893621912);
         assertEq(steps, 10, "precondition: every step took");
+        invariant_Sq_BothSolversAnswerTheSameBytes();
+    }
+
+    /// The sequence the invariant shrank to on 2026-12-10 against a reference that stated no
+    /// amount to the band (before `CARRY X1c L1`): the fixture's bridge/tB pair re-declares
+    /// (16.1e18, 98.2e18) over the 3e24 it holds, about a sixth of the market for tB, and a
+    /// curated V3 book at price 1 joins that hop. On tB -> bridge the book stands above the
+    /// band's upper edge. The Solver walks it for the hop's amount and keeps it
+    /// (`BlazePhoenixMath._walkedAbove`), and the fallback's first hop splits over it; cb1d7d9's
+    /// call stated no amount, the edge dropped the book and the pair filled the hop alone.
+    /// Replayed verbatim so the parting is a row, not a draw.
+    function test_Sq_SameAnswer_AWalkedBookAboveTheEdge() public {
+        this.actDeclare(8427, 4834, 16350);
+        this.actAddBook(7364595344195465240456188833603686141979685415);
+        this.actAddBook(17668197430417570058356571924072);
+        this.actAddBook(23113);
+        this.actDeclare(25569525664508436159921861566739543937455557346575600116020314703193188, 16126616952017726494, 98235337818517113366);
+        this.actAddHeavy(1313373041);
+        assertEq(steps, 6, "precondition: every step took");
+        // The row is a witness only while the walked book is in the plan it parts on.
+        address book = touched[touched.length - 1];
+        Hop memory first = solver.findBestRoutePlan(tB, tA, 3e19).fallbackRoute.hops[0];
+        assertEq(first.tokenOut, bridges[0], "precondition: the fallback goes over the bridge");
+        uint256 onBook;
+        for (uint256 i; i < first.legs.length; ++i) {
+            if (first.legs[i].pool == book && first.legs[i].kind == BPC.KIND_V3) onBook += first.legs[i].amountIn;
+        }
+        assertGt(onBook, 0, "precondition: the Solver fills part of the hop on the walked book");
         invariant_Sq_BothSolversAnswerTheSameBytes();
     }
 

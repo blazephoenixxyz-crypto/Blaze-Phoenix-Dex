@@ -1,13 +1,13 @@
 {
   "readDynamicFee_factory": "8951",
   "readDynamicFee_noFactory": "3695",
-  "solidlyGetAmountOut_stable": "27846",
-  "solidlyGetAmountOut_volatile": "13971",
-  "universalQuote_algebra": "18711",
-  "universalQuote_solidly_stable": "47021",
-  "universalQuote_solidly_volatile": "33146",
-  "universalQuote_v2": "24280",
-  "universalQuote_v3": "20750",
-  "universalQuote_v4": "35438",
-  "v4LegOut": "30724"
+  "solidlyGetAmountOut_stable": "36771",
+  "solidlyGetAmountOut_volatile": "14023",
+  "universalQuote_algebra": "18871",
+  "universalQuote_solidly_stable": "51106",
+  "universalQuote_solidly_volatile": "33358",
+  "universalQuote_v2": "24440",
+  "universalQuote_v3": "20910",
+  "universalQuote_v4": "35919",
+  "v4LegOut": "30984"
 }

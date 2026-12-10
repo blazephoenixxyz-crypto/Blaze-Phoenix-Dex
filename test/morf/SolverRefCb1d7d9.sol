@@ -18,8 +18,25 @@
 // three-hop topologies over two bridges were planned). A third, marked `CARRY MAT-01 (53b04c0)`:
 // the funnel measures a row by the tokenOut it can pay (`_dropDust` reads `BPC.hopMass18` and
 // walks the singleton books, `_heldBooks`), not by the registry's short declared side; the band's
-// vote needs no carry, it reads the live Core's `universalProbe` (MAT-02). Every other line is
-// cb1d7d9's.
+// vote needs no carry, it reads the live Core's `universalProbe` (MAT-02). A fourth, marked
+// `CARRY v4band 11-24`: the split's gate also judges a split that came back with one leg (`{`
+// where cb1d7d9 had `if (legs.length >= 2) {`); the band's other half of that fix (a measured
+// row is never dropped from above, `_measuredAbove`) needs no carry, it lives in the live Math
+// this reference imports. A fifth, marked `CARRY 6137 (538f4f4)`: a split leg whose deep walk
+// stopped with input left carries the input the walk spent, the rest flows on to the last leg
+// (src/BlazePhoenixSolver.sol `_split`); without it one fixed row parted
+// (test/SameAnswerRowsC35.t.sol, `test_C35_Sq_Row1708e27`, measured 2026-12-08). A sixth, marked
+// `CARRY 6175 (d4144a7)`: a reserve leg the route's ceiling would refuse at the size it was
+// handed leaves the split, and a single of that kind is no rival of the split (`_carryDestroyer`,
+// written from that commit's rule, not copied from the Solver); without it
+// `testFuzz_Sq_SameAnswer` parted at the tenth draw of the pinned seed on 5962fd3 and held
+// all 256 on 8815a79, the tree before that rule (measured 2026-12-09). A seventh, marked
+// `CARRY X1c L1 (057ae47)`: the band is told the hop's amount (`BlazePhoenixMath.budgetAt`), so a
+// concentrated pool above the upper edge is judged on the walk of its own book; the rule itself
+// needs no carry, it lives in the live Math (`_walkedAbove`), and a caller that states no amount
+// walks nothing. Without it the invariant of test/SqSameAnswer.t.sol parted on a six-step
+// sequence (`test_Sq_SameAnswer_AWalkedBookAboveTheEdge`, measured 2026-12-10). Every other
+// line is cb1d7d9's.
 //
 // =============================================================================
 //  BlazePhoenix Protocol — BlazePhoenixSolver
@@ -823,7 +840,8 @@ contract SolverRefCb1d7d9 {
             uint256 top;
             assembly ("memory-safe") { top := mload(0x40) }
             (nKept, n, sumPsi, map, psis) =
-                BlazePhoenixMath.select(rates, depths, balsOut, fe, cands, tIn, IHubMath(address(hub)), budget);
+                BlazePhoenixMath.select(rates, depths, balsOut, fe, cands, tIn, IHubMath(address(hub)),
+                    BlazePhoenixMath.budgetAt(budget, amountIn));   // CARRY X1c L1 (057ae47): the hop's amount, stated
             // G3: the answer must be exactly the canonical encoding of what was decoded. The ABI
             // decoder accepts a longer returndata, so the length is checked against the encoding
             // of the decoded values themselves.
@@ -889,7 +907,9 @@ contract SolverRefCb1d7d9 {
         // micro-splits whose marginal output gain is smaller than the real
         // gas cost of the extra legs. The single leg it must beat is the best
         // survivor at full size (post FUNNEL CUT), one full-size quote each.
-        if (legs.length >= 2) {
+        // CARRY v4band 11-24: A SPLIT OF ONE LEG IS GATED TOO (src/BlazePhoenixSolver.sol): its leg
+        // is the heaviest row, not the best paying one; the gate ran only from two legs up.
+        {
             // `cands[0]` is the highest WEIGHT, that is the DEEPEST - never the best priced -
             // and `argmax(rates)` favours SHALLOW pools, because the rates come from a small
             // probe and are MARGINAL prices. Neither heuristic names the best single leg at
@@ -929,6 +949,8 @@ contract SolverRefCb1d7d9 {
             uint256 hF;   // the highest quote among the capacity-held singles ranked at the cap
             for (uint256 i; i < nBand; ) {
                 (Hop memory alt, uint256 aR, uint256 aH, uint256 aF) = _singleLeg(tIn, tOut, amountIn, cands[i], mode, sR, dIn1_, dOt1_);
+                // CARRY 6175 (d4144a7): a single the ceiling would refuse is no rival of the split.
+                if (alt.legs.length != 0 && _carryDestroyer(alt.legs[0])) { unchecked { ++i; } continue; }
                 aR += alt.expectedOut;
                 aH += alt.expectedOut;
                 if (aH > hMax) hMax = aH;
@@ -984,7 +1006,17 @@ contract SolverRefCb1d7d9 {
             // S2: bar 0 resolves a truncated V4 walk; `rL - outL` is what it found above the
             // promise, summed into the hop's rank (`up`) at once - only a V4 leg has any, and a
             // V4 leg is dropped below only when `outL` is zero. `outL` stays the promise.
-            (uint256 outL, uint256 rL, ) = _quote(cands[i], tIn, share, 0, dIn1_, dOt1_);
+            (uint256 outL, uint256 rL, uint256 hL) = _quote(cands[i], tIn, share, 0, dIn1_, dOt1_);
+            // CARRY 6137 (538f4f4, as the rule stands since 654c000): A LEG CARRIES WHAT ITS WALK
+            // VERIFIED. `hL > rL` is a walk cut at the deep limit with input left; the share is
+            // cut to the input the walk spent (`BPC.v4Stop`) and the freed input flows on to the
+            // last leg. `outL` and `rL` stand, as in src/BlazePhoenixSolver.sol `_split`.
+            if (hL > rL) {
+                (, uint256 used, , ) = BPC.v4Stop(_ctx(cands[i], tIn, dIn1_, dOt1_), share);
+                allocated -= share - used;
+                share = used;
+                if (share == 0) { unchecked { ++i; } continue; }
+            }
             if (outL != 0) up += rL - outL;
             // A reserve-shaped pool can never pay more than it holds (out < reserveOut <=
             // balance on an honest pair), so a promise above its tokenOut holdings comes
@@ -1079,6 +1111,17 @@ contract SolverRefCb1d7d9 {
     ) private view returns (Leg[] memory legs, uint256 totalOut, uint256 committedIn, uint256 up, bool held) {
         (legs, totalOut, committedIn, up, held) = _splitCb1d7d9(tIn, amountIn, cands, balsOut, psis, sumPsi, n, mode);
         uint256 m = n;
+        // CARRY 6175 (d4144a7): a destroyer leaves before any leg is tried, while a candidate remains
+        // beside it; the seats are reseated as a tried leg's are, and the split is asked again.
+        for (uint256 d = _carryDestroyerSeat(legs, cands, m); m > 1 && d != m; d = _carryDestroyerSeat(legs, cands, m)) {
+            sumPsi -= psis[d];
+            if (d + 1 == m) _carryCycle(cands, balsOut, psis, rates, BlazePhoenixMath.seatOf(cands, psis, m - 1), m - 2, m - 2);
+            else _carryCycle(cands, balsOut, psis, rates, d, m - 2, m - 1);
+            m -= 1;
+            bool h6;
+            (legs, totalOut, committedIn, up, h6) = _splitCb1d7d9(tIn, amountIn, cands, balsOut, psis, sumPsi, m, mode);
+            held = held || h6;
+        }
         while (legs.length >= 3) {
             uint256 j = _carryWorstPaid(legs, cands, rates, m);
             if (j == m || !_carryAnotherPaysAtLeast(legs, cands[j].pool, rates[j])) return (legs, totalOut, committedIn, up, held);
@@ -1096,6 +1139,27 @@ contract SolverRefCb1d7d9 {
             committedIn = c2;
             up = u2;
         }
+    }
+
+    // ===== CARRY 6175 (d4144a7): A DESTROYER RESERVE LEG LEAVES THE SPLIT ======================
+    // Not in cb1d7d9. Written here from the rule of d4144a7, not copied from the Solver's `_placed`:
+    //   a reserve leg whose measured impact, at the size the split handed it, reaches the ceiling
+    //   the route assembly refuses on (MAX_ROUTE_IMPACT_BPS) leaves the split while two or more
+    //   candidates remain. Its weight passes to the others and the split is asked again, from its
+    //   first leg. The last candidate is not tried: alone, the assembly answers for it.
+    /// @dev Whether `L` is a reserve leg the route's ceiling refuses at its size.
+    function _carryDestroyer(Leg memory L) private view returns (bool) {
+        if (!BPC.kindHas(L.kind, BPC.A_RESERVES)) return false;
+        return _legImpactBps(L) >= MAX_ROUTE_IMPACT_BPS;
+    }
+
+    /// @dev The seat in [0, m) of the split's first destroyer leg, or `m` when it has none.
+    function _carryDestroyerSeat(Leg[] memory legs, PoolInfo[] memory cands, uint256 m) private view returns (uint256) {
+        for (uint256 l; l < legs.length; ++l) {
+            if (!_carryDestroyer(legs[l])) continue;
+            for (uint256 i; i < m; ++i) if (cands[i].pool == legs[l].pool) return i;
+        }
+        return m;
     }
 
     /// @dev The seat in [0, m) of the split's worst-paid leg by probe rate, or `m` when no seat

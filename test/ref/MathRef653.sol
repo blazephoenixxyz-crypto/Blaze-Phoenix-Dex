@@ -1,6 +1,28 @@
 // SPDX-License-Identifier: BUSL-1.1
 // FROZEN REFERENCE for test/G52SameAnswer.t.sol: src/BlazePhoenixMath.sol of 653b1dc, literally,
 // except the library name (MathRef653), the interface name (IHubMathRef653) and the import path.
+//
+// CARRY v4band 11-24, THE MEASURED RIVAL (src/BlazePhoenixMath.sol `_measuredAbove`): a row the
+// contract measures itself (a reserves row a registered factory vouches for or the curated tier
+// wrote, a singleton book with no hook) is never dropped from above by the band; the upper edge
+// still judges every row it cannot measure. Carried literally, marked `CARRY v4band 11-24`, read
+// on this reference's own scale: the band here judges the rates around a base RATE (the live
+// Math judges prices around a base row), so "above the base" is `rates[i] > base`. Without it
+// the reference would hold the Solver to the rule the fix removed: test/G52SameAnswer.t.sol's
+// fuzz draws measured pairs at 120 % and 80 % of the market, and the comparison parted there.
+//
+// CARRY L3 (d7264d0) and CARRY 20ad9a3 (same function): a reserves row above the base is also
+// kept when a registered factory derives its pair (`_vouched`, asked of `discoverFor`), and a
+// pair that states a stable curve (the live Core's `statesStableCurve`, its one producer) is
+// judged by the edge. Carried literally; `discoverFor` joins `IHubMathRef653` for it. Without
+// the first, test/SameAnswerRowsC29.t.sol parted from d7264d0 to 37e2e86 (measured 2026-12-01).
+//
+// CARRY W1 (6a5b546), THE WEIGHTS ARE THE DEPTHS: 653b1dc floored each depth to 1/10 000 of the
+// deepest survivor before it shared the order; src/BlazePhoenixMath.sol `_weights` now gives each
+// row its depth (I-W), and so does `_weights` here, its body carried literally. The D10 reference
+// took the rule in 698e50b and this one did not: test/SameAnswerRowsC32.t.sol parted on the
+// shares alone, whole trees, green at d7264d0 and red from 6a5b546 to 5441491 (measured
+// 2026-12-08), the same pools on both sides and every leg exact against its book.
 // =============================================================================
 //  BlazePhoenix Protocol — BlazePhoenixMath
 //  Version    : 2.0.0
@@ -33,10 +55,12 @@
 pragma solidity 0.8.36;
 
 import {CoreRefCb1d7d9 as BPC, PoolInfo} from "./CoreRefCb1d7d9.sol";
+import {BlazePhoenixCore as LiveCore} from "../../src/BlazePhoenixCore.sol";
 
 /// @notice The three Hub reads the band's vote needs (`_mutedVotes`, `_heldShare`).
 interface IHubMathRef653 {
     function getSlot(bytes32 key) external view returns (uint256);
+    function discoverFor(address tA, address tB) external view returns (PoolInfo[] memory);
     function keyOf(address pool, address tA, address tB) external pure returns (bytes32);
     function v4PoolManager() external view returns (address);
 }
@@ -185,6 +209,8 @@ library MathRef653 {
             // non-zero here (the median==0 early-return above), so fall back to it.
             if (base == 0) base = median;
             kept = _inBand(rates, n, base);   // the band itself: one producer (S2 check too)
+            // CARRY v4band 11-24: a row the contract measures itself is never dropped from above.
+            kept |= _measuredAbove(rates, n, base, cands, hub);
         }
 
         // Band filter reuses the cached probe rates — no second probe quote.
@@ -477,6 +503,39 @@ library MathRef653 {
         }
     }
 
+    /// @dev CARRY v4band 11-24 (see the header): src/BlazePhoenixMath.sol `_measuredAbove`, on this
+    ///      reference's scale (bit i set = row i's rate is above the base rate `base` and its
+    ///      figure is measured: a reserves row `active` or of tier 0, or a singleton book with no
+    ///      hook). The live NatSpec says why.
+    function _measuredAbove(uint256[] memory rates, uint256 n, uint256 base, PoolInfo[] memory cands, IHubMathRef653 hub)
+        private view returns (uint256 over)
+    {
+        for (uint256 i; i < n; ) {
+            if (rates[i] > base) {
+                PoolInfo memory p = cands[i];
+                // CARRY 20ad9a3: a pair that states a stable curve is not on the row's formula.
+                // CARRY L3 (d7264d0): a pair a registered factory derives is vouched for.
+                if (BPC.kindHas(p.kind, BPC.A_RESERVES) && !LiveCore.statesStableCurve(p.pool)
+                    ? p.active || BPC.decodeTier(hub.getSlot(BPC.pairKey(p.pool, p.token0, p.token1))) == 0
+                        || _vouched(hub, p)
+                    : BPC.kindHas(p.kind, BPC.A_CONC_SING) && p.hooks == address(0)) over |= 1 << i;
+            }
+            unchecked { ++i; }
+        }
+    }
+
+    /// @dev CARRY L3 (d7264d0): src/BlazePhoenixMath.sol `_vouched`, literally. `active` is one
+    ///      sweep's answer and a fresh registry skips that sweep; the question then goes to its
+    ///      one producer, `discoverFor`. The live NatSpec says why.
+    function _vouched(IHubMathRef653 hub, PoolInfo memory p) private view returns (bool) {
+        PoolInfo[] memory hits = hub.discoverFor(p.token0, p.token1);
+        for (uint256 i; i < hits.length; ) {
+            if (hits[i].pool == p.pool) return true;
+            unchecked { ++i; }
+        }
+        return false;
+    }
+
     /// @dev The weighted median itself: rates with their votes `w`, dead pools excluded.
     function _wMedian(uint256[] memory rates, uint256[] memory w, uint256 n) private pure returns (uint256) {
         uint256[] memory r = new uint256[](n);
@@ -560,10 +619,15 @@ library MathRef653 {
             if (depth[i] > mx) mx = depth[i];
             unchecked { ++i; }
         }
+        // CARRY W1 (6a5b546): a weight is the depth itself, where 653b1dc had
+        // `mx == 0 ? 1 : BPC.mulDiv(depth[i], 10_000, mx)`. `s` is zero for any depth a pool can
+        // hold; it only keeps the sum inside the word.
+        uint256 s;
+        while ((mx >> s) > type(uint256).max / n) { unchecked { ++s; } }
         for (uint256 i; i < n; ) {
-            // `mx == 0` only happens if NO candidate reported depth: then everyone gets weight 1
-            // and the split is uniform, the only honest thing to do without a measurement.
-            uint256 w = mx == 0 ? 1 : BPC.mulDiv(depth[i], 10_000, mx);
+            // A row that reported no depth takes the floor below. If NO row reported one,
+            // the split is uniform, the only honest thing to do without a measurement.
+            uint256 w = depth[i] >> s;
             if (w == 0) w = 1;   // non-zero but tiny depth does not vanish from the split
             psis[i] = w;
             sumPsi += w;

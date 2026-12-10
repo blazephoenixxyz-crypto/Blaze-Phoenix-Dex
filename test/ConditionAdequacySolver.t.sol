@@ -421,17 +421,46 @@ contract CABandMachinery is CABase {
     ///  walk meets it on the fair pool (210k + 400k), the candidate order on the 1.3 pool.
     ///  History: until 2026-11-10 the 1.3 pool was (500k, 650k) and weighed its short side,
     ///  500k of tokenA; counted in tokenB it holds 650k and is the median of 1.26M itself.
+    ///  History (2026-12-10): red from 09ef02e to 201742b on the route's pool. An attested pair
+    ///  priced above the base is a measured row and stays whatever the base is
+    ///  (`BlazePhoenixMath._measuredAbove`), so the band stopped admitting one candidate. The
+    ///  1.3 pool is now a pair the contract only models: it states a stable curve by Camelot's
+    ///  name (one reader, `BPC.statesStableCurve`), with the same reserves, mass and quote. The
+    ///  measured row is the twin below. Mutant MV-6a (the pair's curve is not read): the 1.3
+    ///  pool stays above the fair base and takes the order.
     function test_L1056c2_WeightedMedianWalksTheSortedPairs() public {
         _fresh();
         MockV2Pair fair = _seedV2(address(tokenA), address(tokenB), 400_000e18, 400_000e18); // rate ~1.0, mass 400k
-        _seedV2(address(tokenA), address(tokenB), 400_000e18, 520_000e18);                   // rate ~1.3, mass 520k
+        MockV2Pair dear = _seedV2(address(tokenA), address(tokenB), 400_000e18, 520_000e18); // rate ~1.3, mass 520k
         _seedV2(address(tokenA), address(tokenB), 300_000e18, 210_000e18);                   // rate ~0.7, mass 210k
+        vm.mockCall(address(dear), abi.encodeWithSelector(0x9e548b7f), abi.encode(uint256(1)));
 
         RoutePlan memory plan = solver.findBestRoutePlan(address(tokenA), address(tokenB), 1_000e18);
         assertEq(plan.best.hops[0].legs.length, 1, "band must keep exactly the median-rate pool");
         assertEq(plan.best.hops[0].legs[0].pool, address(fair),
             "the depth-weighted median must anchor on the fair pool, not the reversed-walk one");
         assertEq(plan.best.totalOut, BPC.outV2(1_000e18, 400_000e18, 400_000e18, 30));
+    }
+
+    ///  The measured twin: the same three pairs, and the 1.3 pool states no other curve. Its
+    ///  quote is the formula it pays on, so it stays above the fair base and the split's gate
+    ///  gives it the order: the plan promises what its reserves pay (the constant-product rule
+    ///  written here, not `BPC.outV2`), which is more than the fair pool alone pays.
+    ///  Mutant MV-1 (the union with the measured rows is gone): the fair pool alone.
+    function test_L1056c2_AMeasuredPairAboveTheMedianStaysAndTakesTheOrder() public {
+        _fresh();
+        _seedV2(address(tokenA), address(tokenB), 400_000e18, 400_000e18);
+        MockV2Pair dear = _seedV2(address(tokenA), address(tokenB), 400_000e18, 520_000e18);
+        _seedV2(address(tokenA), address(tokenB), 300_000e18, 210_000e18);
+
+        RoutePlan memory plan = solver.findBestRoutePlan(address(tokenA), address(tokenB), 1_000e18);
+        assertEq(plan.best.hops[0].legs.length, 1, "the order was split beside the best measured pair");
+        assertEq(plan.best.hops[0].legs[0].pool, address(dear),
+            "a measured pair above the median base did not take the order");
+        uint256 pays = (997 * uint256(1_000e18) * 520_000e18) / (1000 * uint256(400_000e18) + 997 * uint256(1_000e18));
+        assertEq(plan.best.totalOut, pays, "the plan promises other than what the pair's reserves pay");
+        assertGt(pays, (997 * uint256(1_000e18) * 400_000e18) / (1000 * uint256(400_000e18) + 997 * uint256(1_000e18)),
+            "the order is paid no more than the fair pool alone pays it");
     }
 }
 
@@ -574,16 +603,66 @@ contract CASplitGateAlt is CABase {
     ///  below D's single. Real: gate collapses onto D exactly. Neutralised,
     ///  the worse alt S replaces D, the collapse threshold drops below the
     ///  split's total, and the 3-leg split is returned instead.
+    ///
+    /// History (2026-12-10): red from 09ef02e to 181a877 ("the micro-split must collapse: 2 != 1").
+    /// S is an attested pair priced above the base, a measured row, and it stays whatever the
+    /// base is (`BlazePhoenixMath._measuredAbove`), so the plan put a leg on it. The collapse
+    /// this test reads needs an S the band drops, so S is now a pair the contract only models:
+    /// it states a stable curve by Camelot's name (one reader, `BPC.statesStableCurve`), with
+    /// the same reserves, psi and quote. The measured row is the twin below.
+    /// Mutant MV-6a (the pair's curve is not read): S stays and takes a leg.
     function test_L918c2_WorseAltSingleMustNotLowerTheCollapseBar() public {
         _fresh();
         MockV2Pair D = _seedV2(address(tokenA), address(tokenB), 1_000_000e18, 1_000_000e18);
-        _seedV2(address(tokenA), address(tokenB), 10_000e18, 10_200e18);   // S: rate 1.017, thin
+        MockV2Pair S = _seedV2(address(tokenA), address(tokenB), 10_000e18, 10_200e18); // S: rate 1.017, thin
         _seedV2(address(tokenA), address(tokenB), 300_000e18, 292_000e18); // T: rate 0.970, mid
+        vm.mockCall(address(S), abi.encodeWithSelector(0x9e548b7f), abi.encode(uint256(1)));
         RoutePlan memory plan = solver.findBestRoutePlan(address(tokenA), address(tokenB), 1_000e18);
         assertEq(plan.best.hops[0].legs.length, 1, "the micro-split must collapse");
         assertEq(plan.best.hops[0].legs[0].pool, address(D),
             "collapse must land on the deep single, not the worse best-rate pool");
         assertEq(plan.best.totalOut, BPC.outV2(1_000e18, 1_000_000e18, 1_000_000e18, 30));
+    }
+
+    /// The measured twin: the same three pairs, and S states no other curve. Its quote is the
+    /// formula it pays on, so it stays above the base, and the plan sends the order where it is
+    /// paid most: every leg is promised what its pair's reserves pay, a leg sits on S, and the
+    /// plan pays more than the deep pair alone, the plan the modelled row collapses onto
+    /// (996217931284319455460 against 996006981039903216493, +2.118 bps, measured at 181a877).
+    /// Oracle: the constant-product rule at 30 bps written here, not the library's.
+    /// Mutant MV-1 (the union with the measured rows is gone): no leg on S.
+    function _xyk(uint256 x, uint256 rIn, uint256 rOut) private pure returns (uint256) {
+        return (997 * x * rOut) / (1000 * rIn + 997 * x);
+    }
+
+    function test_L918c2_AMeasuredPairAboveTheBaseTakesALegAndThePlanPaysMoreThanTheCollapse() public {
+        _fresh();
+        MockV2Pair D = _seedV2(address(tokenA), address(tokenB), 1_000_000e18, 1_000_000e18);
+        MockV2Pair S = _seedV2(address(tokenA), address(tokenB), 10_000e18, 10_200e18);
+        MockV2Pair T = _seedV2(address(tokenA), address(tokenB), 300_000e18, 292_000e18);
+        RoutePlan memory plan = solver.findBestRoutePlan(address(tokenA), address(tokenB), 1_000e18);
+        assertEq(plan.best.hops.length, 1, "the route is not direct");
+        Leg[] memory legs = plan.best.hops[0].legs;
+
+        bool onS;
+        uint256 paid;
+        uint256 spent;
+        for (uint256 i; i < legs.length; ++i) {
+            address pool = legs[i].pool;
+            uint256 pays = pool == address(S) ? _xyk(legs[i].amountIn, 10_000e18, 10_200e18)
+                : pool == address(D) ? _xyk(legs[i].amountIn, 1_000_000e18, 1_000_000e18)
+                : _xyk(legs[i].amountIn, 300_000e18, 292_000e18);
+            assertTrue(pool == address(S) || pool == address(D) || pool == address(T), "a leg on none of the three");
+            assertEq(legs[i].expectedOut, pays, "a leg is promised other than what its reserves pay");
+            onS = onS || pool == address(S);
+            paid += pays;
+            spent += legs[i].amountIn;
+        }
+        assertTrue(onS, "a measured pair above the base was dropped");
+        assertEq(spent, 1_000e18, "the legs do not spend the order");
+        assertEq(plan.best.totalOut, paid, "the plan promises other than what its legs pay");
+        assertEq(paid, 996217931284319455460, "the plan pays other than the measured figure");
+        assertGt(paid, _xyk(1_000e18, 1_000_000e18, 1_000_000e18), "the order is paid no more than the collapse onto the deep pair");
     }
 }
 

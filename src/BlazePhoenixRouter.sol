@@ -71,6 +71,7 @@ import {
     BlazePhoenixCore as BPC,
     Route, Hop, Leg, RoutePlan, MAX_HOPS, MAX_LEGS_PER_HOP
 } from "./BlazePhoenixCore.sol";
+import {MIN_SPLIT_IMPROVEMENT_PPM} from "./BlazePhoenixSolver.sol";
 
 interface ISolverR {
     function findBestRoutePlan(address tIn, address tOut, uint256 amountIn)
@@ -190,6 +191,7 @@ contract BlazePhoenixRouter {
     uint256 private constant TSLOT_AMT   = uint256(keccak256("blaze.r.amt"));
     uint256 private constant TSLOT_V4IN  = uint256(keccak256("blaze.r.v4in"));
     uint256 private constant TSLOT_V4OUT = uint256(keccak256("blaze.r.v4out"));
+    uint256 private constant TSLOT_V4BAR = uint256(keccak256("blaze.r.v4bar"));
     uint256 private constant TSLOT_LOCK  = uint256(keccak256("blaze.r.lock"));
     uint256 private constant TSLOT_FOT   = uint256(keccak256("blaze.r.fot"));
     // FEE LEDGER (2026-09-05). Counted by the one function that pays the protocol fee, read once
@@ -685,7 +687,53 @@ contract BlazePhoenixRouter {
     ///      2026-09-05 each summed the legs in its own loop, which is two producers of one number
     ///      and the defect signature this codebase names first.
     function _legSum(Hop calldata hop) private pure returns (uint256 c) {
-        for (uint256 i; i < hop.legs.length; ) { c += hop.legs[i].amountIn; unchecked { ++i; } }
+        for (uint256 i; i < hop.legs.length; ) {
+            // A price-limited V4 leg fills out of the hop's whole input up to its limit; the
+            // hop's commitment, and so its fee base and its scale, is its exact legs'.
+            if (!_limited(hop.legs[i])) c += hop.legs[i].amountIn;
+            unchecked { ++i; }
+        }
+    }
+
+    /// @dev Whether `leg` carries a price limit (`BPC.v4Limit`). Only a hop's first leg, V4 and
+    ///      hookless, ahead of at least one exact leg, may: `_hopScaleImpactAndQuote` refuses
+    ///      every other shape before anything is spent.
+    function _limited(Leg calldata leg) private pure returns (bool on) {
+        (on, ) = BPC.v4Limit(leg.auxId);
+    }
+
+    /// @dev The window bar of a hop whose first leg is price-limited: MIN_SPLIT_IMPROVEMENT_PPM
+    ///      of what its exact legs declare. Past its floor the limited leg goes on only while a
+    ///      window pays this much above what its input is worth at the limit (`BPC.v4Fill`).
+    ///      The bar prices one more window's gas: it moves where the leg stops, never the rate
+    ///      it fills at. `_carry` clears it once the leg has run.
+    function _v4Bar(Hop calldata hop) private {
+        uint256 e;
+        for (uint256 i = 1; i < hop.legs.length; ) { e += hop.legs[i].expectedOut; unchecked { ++i; } }
+        e = BPC.mulDiv(e, MIN_SPLIT_IMPROVEMENT_PPM, 1_000_000);
+        uint256 sB = TSLOT_V4BAR;
+        assembly { tstore(sB, e) }
+    }
+
+    /// @dev After the price-limited leg filled `took` out of the hop's input `s`: what is left
+    ///      goes to the exact legs in their declared shares. Their quotes were measured on
+    ///      shares of `s` and scale to what is left; the limited leg's own quote scales to what
+    ///      it filled, never past `legAmt`, the amount it was measured at. Returns the input
+    ///      left and the hop's quote, the sum of the rewritten leg quotes.
+    function _carry(uint256[] memory q, uint256 s, uint256 took, uint256 legAmt)
+        private returns (uint256 s2, uint256 hq)
+    {
+        s2 = s - took;
+        hq = took < legAmt ? BPC.mulDiv(q[0], took, legAmt) : q[0];
+        q[0] = hq;
+        for (uint256 i = 1; i < q.length; ) {
+            uint256 v = s2 == s ? q[i] : BPC.mulDiv(q[i], s2, s);
+            q[i] = v;
+            hq += v;
+            unchecked { ++i; }
+        }
+        uint256 sB = TSLOT_V4BAR;
+        assembly { tstore(sB, 0) }
     }
 
     /// @notice The fee for hop `h`, charged in THAT hop's token.
@@ -894,7 +942,7 @@ contract BlazePhoenixRouter {
     function _hopScaleImpactAndQuote(
         Hop calldata hop, uint256 h, uint256 amountIn, uint256[] memory bridgeBase,
         uint256[] memory legQuotes
-    ) private view returns (uint256 scaleNum, uint256 scaleDen, uint256 impactAcc, uint256 quoteAcc) {
+    ) private returns (uint256 scaleNum, uint256 scaleDen, uint256 impactAcc, uint256 quoteAcc) {
         uint256 legs = hop.legs.length;
         {
             // R3 / BP-15 (invariant I1 — holds-nothing on the INPUT side): hop 0
@@ -907,7 +955,7 @@ contract BlazePhoenixRouter {
             // attacker sizes scaleDen to that balance); only excluding the pre-swap
             // balance does. Mirrors the bridge residual sweep, which baselines the
             // same amount.
-            uint256 realIn = amountIn;
+            uint256 realIn;
             if (h != 0) {
                 uint256 bal = _bal(hop.tokenIn);
                 // 4111: and no more than the previous hop's legs were measured to deliver
@@ -918,6 +966,12 @@ contract BlazePhoenixRouter {
                 // handing it to the payer.
                 realIn = _owned(bal, bridgeBase[h - 1], amountIn);
                 bridgeBase[h - 1] = bal - realIn;
+            } else {
+                // Hop 0 asks the same question against baseIn (the balance held before the
+                // pull, parked in the last slot, which no bridge uses): the fee push in
+                // tokenIn ran since the pull was measured, and a restatement it fired is not
+                // this swap's to spend out of the balance the input sweep leaves untouched.
+                realIn = _owned(_bal(hop.tokenIn), bridgeBase[bridgeBase.length - 1], amountIn);
             }
             uint256 quotedIn = _legSum(hop);
             // SECURITY (issue #1 cap × BP-02 floor seam): the hop-0 cap is
@@ -940,6 +994,20 @@ contract BlazePhoenixRouter {
         for (uint256 l; l < legs; ) {
             Leg calldata leg = hop.legs[l];
             uint256 legAmt = BPC.mulDiv(leg.amountIn, scaleNum, scaleDen);
+            {
+                // A price limit (`BPC.v4Limit`, bits 160..184 of auxId) rides only on the hop's
+                // first leg, V4 and hookless, ahead of at least one exact leg: `_legSum` leaves
+                // it out of the scale and `_execute` hands it the hop's input, so on any other
+                // leg it would move money the route never committed.
+                uint256 hi = (uint256(leg.auxId) >> 160) & 0x1ffffff;
+                if (hi != 0) {
+                    if (!BPC.kindHas(leg.kind, BPC.A_CONC_SING)) revert RouterE(3);
+                    if (hi >> 24 != 0) {
+                        if (l != 0 || legs < 2 || leg.hooks != address(0)) revert RouterE(3);
+                        _v4Bar(hop);
+                    }
+                }
+            }
 
             if (BPC.kindHasAny(leg.kind, BPC.A_RESERVES | BPC.A_CONC_POOL)) {
                 // K2 (2026-10-21): the pair-shaped and concentrated arms are ONE Core call
@@ -1051,6 +1119,7 @@ contract BlazePhoenixRouter {
             if (bt != tokenIn && bt != tokenOut) bridgeBase[bh] = _bal(bt);
             unchecked { ++bh; }
         }
+        bridgeBase[route.hops.length - 1] = baseIn;
 
         // ─── WHERE THE FEE LANDS ───────────────────────────────────────
         // ANCHOR BY VALUE, NOT BY INDEX. The previous version anchored on the
@@ -1315,15 +1384,23 @@ contract BlazePhoenixRouter {
                     uint256 remaining = _bal(legIn);
                     if (remaining < scaledAmt) scaledAmt = remaining;
                 }
+                // The price-limited first leg spends out of the hop's whole input, `legAmt`
+                // (its verified share) being its floor; what it fills is its input from here
+                // on, and the exact legs share what is left (`_carry`).
+                if (_limited(leg)) scaledAmt = scaleNum;
+                (uint256 legGot, uint256 legBound, uint256 legDecl, uint256 took) = _execScaled(
+                    leg, legIn, legOutRaw, scaledAmt, legQuotes[l], legAmt
+                );
+                if (_limited(leg)) {
+                    scaledAmt = took;
+                    (scaleNum, hopQuote) = _carry(legQuotes, scaleNum, took, legAmt);
+                }
                 // A leg with a zero scaled input never reaches the pool:
                 // `_execScaled` returns (0,0,0) before any transfer or swap. Record
                 // WHICH legs actually ran, so the registry credits execution and
                 // not calldata. The index runs across the whole route and both
                 // loops walk the same calldata in the same order.
                 if (scaledAmt != 0) executedMask |= (uint256(1) << legIdx);
-                (uint256 legGot, uint256 legBound, uint256 legDecl, uint256 took) = _execScaled(
-                    leg, legIn, legOutRaw, scaledAmt, legQuotes[l], legAmt
-                );
                 legOut[legIdx] = legGot;
                 legTook[legIdx] = took;
                 unchecked { ++legIdx; }
@@ -1772,7 +1849,10 @@ contract BlazePhoenixRouter {
                 revert RouterE(19);
             (declared, took) = _execV3Amt(leg, tokenIn, amt);
         } else if (BPC.kindHas(k, BPC.A_CONC_SING)) {
-            (declared, took) = _execV4Amt(leg, tokenIn, amt);
+            (declared, took) = _execV4Amt(leg, tokenIn, amt, legAmt);
+            // A price-limited leg's `amt` is its budget, not its fill: its floor and its
+            // quote's coverage read what it filled, never past `legAmt`, where both were measured.
+            if (_limited(leg)) amt = took < legAmt ? took : legAmt;
         } else {
             revert RouterE(8);
         }
@@ -1828,6 +1908,13 @@ contract BlazePhoenixRouter {
             // case `amt < legAmt` and the pro-rata UNDERSTATES the true quote at the smaller
             // amount, because the quote curve is concave. Understating the floor fails OPEN: it
             // never invents a limit that honest execution cannot meet.
+            //
+            // THE OTHER DIRECTION, `amt > leg.amountIn`, EXISTS ON HOP 1 AND IS DELIBERATE. Hop 0 is
+            // capped at its plan; hop 1 is the last hop and the Router keeps nothing, so a bridge
+            // that delivered more than hop 1 planned feeds all of it in. The bound then carries the
+            // attested RATE past the attested point: the leg floor asks whether the rate fell more
+            // than a fifth, and a thin pool force-fed the surplus is refused (RouterE(5), the caller
+            // keeps the input). Capped at the plan, the surplus could be lost on the curve unasked.
             //
             // FAILS OPEN when THERE IS NO MEASUREMENT — never when the caller asks for it. A venue
             // with no quote (dead pool, unreadable fee) gives `legQuote == 0` and the gate does not
@@ -2024,7 +2111,7 @@ contract BlazePhoenixRouter {
 
     /// @return declared the amount unlockCallback took from the PoolManager (DEX-11).
     /// @return took the amount unlockCallback owed and settled: what the manager consumed.
-    function _execV4Amt(Leg calldata leg, address tokenIn, uint256 amt) private returns (uint256 declared, uint256 took) {
+    function _execV4Amt(Leg calldata leg, address tokenIn, uint256 amt, uint256 floor) private returns (uint256 declared, uint256 took) {
         address mgr = hub.v4PoolManager();
         if (mgr == address(0)) revert RouterE(8);
         if (leg.hooks != address(0)) {
@@ -2088,9 +2175,20 @@ contract BlazePhoenixRouter {
             currency0: c0, currency1: c1, fee: leg.fee,
             tickSpacing: leg.tickSpacing, hooks: leg.hooks
         });
+        // A price-limited leg (limit tick in the high bits of auxId) fills in windows up to its
+        // limit; `lim` carries the tick with bit 255 set, zero for every other leg. The window
+        // bar was stored for this hop by `_hopScaleImpactAndQuote` (`_v4Bar`).
+        (bool on, int24 limTick) = BPC.v4Limit(leg.auxId);
+        uint256 lim;
+        uint256 bar;
+        if (on) {
+            lim = (uint256(1) << 255) | uint256(uint24(limTick));
+            uint256 sB = TSLOT_V4BAR;
+            assembly { bar := tload(sB) }
+        }
         // The PoolManager returns unlockCallback's bytes unchanged (v4-core PoolManager.unlock).
         (declared, took) = abi.decode(
-            IV4PoolManager(mgr).unlock(abi.encode(key, leg.zeroForOne, amt, bytes(""))), (uint256, uint256)
+            IV4PoolManager(mgr).unlock(abi.encode(key, leg.zeroForOne, amt, bytes(""), lim, bar, floor)), (uint256, uint256)
         );
         assembly { tstore(sI, 0) tstore(sO, 0) }
     }
@@ -2181,35 +2279,24 @@ contract BlazePhoenixRouter {
     function unlockCallback(bytes calldata data) external returns (bytes memory) {
         address mgr = hub.v4PoolManager();
         if (msg.sender != mgr) revert RouterE(6);
-        (IV4PoolManager.V4PoolKey memory key, bool zfo, uint256 amt, bytes memory hookData)
-            = abi.decode(data, (IV4PoolManager.V4PoolKey, bool, uint256, bytes));
         uint256 sI = TSLOT_V4IN;
         uint256 sO = TSLOT_V4OUT;
         address tIn;
         address tOut;
         assembly { tIn := tload(sI) tOut := tload(sO) }
         if (tIn == address(0) || tOut == address(0)) revert RouterE(6);
-        IV4PoolManager.SwapParams memory p = IV4PoolManager.SwapParams({
-            zeroForOne:        zfo,
-            amountSpecified:   -int256(amt),
-            sqrtPriceLimitX96: zfo ? BPC.MIN_SQRT_PRICE_PLUS_ONE : BPC.MAX_SQRT_PRICE_MINUS_ONE
-        });
-        int256 bd = IV4PoolManager(mgr).swap(key, p, hookData);
-        // V4 returns a packed BalanceDelta: amount0 high 128 bits, amount1 low
-        // 128 bits, each int128. The mock returned two int256s; the real
-        // PoolManager packs them. This was only visible on a real fork.
-        int256 d0 = int256(int128(bd >> 128));
-        int256 d1 = int256(int128(bd));
-        int256 owedDelta     = zfo ? d0 : d1;
-        int256 receivedDelta = zfo ? d1 : d0;
-        if (owedDelta > 0 || receivedDelta < 0) revert RouterE(8);
-        uint256 owe  = uint256(-owedDelta);
-        uint256 recv = uint256(receivedDelta);
-        // The pool cannot demand more input than the amount committed to this
-        // leg — mirrors the V3 callback's maxAmt cap. Bounds a malicious pool
-        // or hook to the current leg's budget so it cannot pull the input
-        // budgeted to sibling legs.
-        if (owe > amt) revert RouterE(8);
+        // The swap(s) run in the Core (`BPC.v4Fill`) by DELEGATECALL, in this frame: the
+        // PoolManager still sees this Router as the caller of `swap`. A swap whose deltas carry
+        // the wrong sign, or a window charged past what was left, comes back as
+        // `owe == type(uint256).max`; the line below is the one producer of the refusal, and it
+        // also holds the leg to the `amt` it committed (word 6 of `data`, as `_execV4Amt`
+        // encoded it): a pool or hook cannot pull the input budgeted to sibling legs. The
+        // sentinel is named, not inferred from `owe > amt`: at `amt == type(uint256).max` the
+        // two are equal and only the second arm refuses.
+        (address c0, bool zfo, uint256 owe, uint256 recv) = BPC.v4Fill(mgr, data);
+        uint256 amt;
+        assembly { amt := calldataload(add(data.offset, 192)) }
+        if (owe > amt || owe == type(uint256).max) revert RouterE(8);
         // Single-shot (checks-effects-interactions): clear the transient unlock
         // context before settling, so any re-entry into this callback reads
         // tIn == 0 and reverts(6).
@@ -2227,7 +2314,10 @@ contract BlazePhoenixRouter {
         // working unchanged. TSLOT_ETHOK opens receive() to exactly one
         // sender for exactly one call, closed again before anything else runs.
         uint256 sE = TSLOT_ETHOK;
-        if (key.currency0 == address(0) && zfo) {
+        // A limited leg whose first window was empty owes and receives nothing: no
+        // settle or take of zero (a token may refuse a zero transfer).
+        if (owe == 0) {
+        } else if (c0 == address(0) && zfo) {
             assembly { tstore(sE, tIn) }
             IWETH(tIn).withdraw(owe);
             assembly { tstore(sE, 0) }
@@ -2237,7 +2327,8 @@ contract BlazePhoenixRouter {
             BPC.safeTransfer(tIn, mgr, owe);
             IV4PoolManager(mgr).settle();
         }
-        if (key.currency0 == address(0) && !zfo) {
+        if (recv == 0) {
+        } else if (c0 == address(0) && !zfo) {
             assembly { tstore(sE, mgr) }
             IV4PoolManager(mgr).take(address(0), address(this), recv);
             assembly { tstore(sE, 0) }
@@ -2338,9 +2429,23 @@ contract BlazePhoenixRouter {
                 // the operator's door measures with it too since the ninth wave (dex-17). The
                 // per-family rules, and the defects that shaped them, live with the code there.
                 // Its top bit says whether this trade anchors the pool's clock (tickDepth18).
-                uint256 depth = BPC.tickDepth18(
-                    leg.pool, leg.kind, t0, t1, v4mgr, pid, inM, outM, leg.zeroForOne
-                );
+                //
+                // ONE READ PER POST-SWAP EPOCH (reserves kinds). The Hub asks a pair-shaped
+                // row `reservesHeld` before it ticks it: the same getReserves and two balances
+                // this call read one frame earlier, in the same state. The owner of the gate
+                // measures instead: THE ASK is the one depth word the producer never emits (the
+                // anchor bit over a zero depth), handed with the hop's (tokenIn, tokenOut) so the
+                // Hub pairs each amount with its token. Only where calldata's pool order is the
+                // address order, which is the order the Hub sorts to: then the Hub's call has
+                // this call's arguments. Any other leg keeps the read here.
+                uint256 depth = BPC.TICK_ANCHORED;
+                if (BPC.kindHas(leg.kind, BPC.A_RESERVES) && t0 < t1) {
+                    (t0, t1) = (hop.tokenIn, hop.tokenOut);
+                } else {
+                    depth = BPC.tickDepth18(
+                        leg.pool, leg.kind, t0, t1, v4mgr, pid, inM, outM, leg.zeroForOne
+                    );
+                }
                 try hub.recordSwap(
                     regPool, leg.kind, leg.fee, leg.hooks,
                     t0, t1, inM, outM, depth

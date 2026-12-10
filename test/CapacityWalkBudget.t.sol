@@ -818,25 +818,74 @@ contract CapacityWalkBudgetTest is Test {
         assertGe(_settles(amt, plan), _net(hPays), "and delivers it, net of the protocol fee");
     }
 
-    /// A held book beside a pool priced at a quarter of it, which the band leaves out: the
-    /// hop keeps one candidate, held at its cap (45e18 of 150e18), and the walk settles it.
-    function test_3073_OneHop_BandKeepsOneHeldBook_PromiseIsItsBook() public {
-        MockV3BookPool h = _book(t0, t1, FEE, 1_000_000e18, 150e18);
-        MockV3BookPool off = new MockV3BookPool(t0, t1, 500, TS);
-        off.setState(uint160(1 << 95), 1_000e18);
+    /// The rival of the two rows below: L 1,000e18, 10e18 of each token, priced at `num/den` of
+    /// the held book in the hop's direction. The mock sorts its tokens by address, so the price
+    /// is written for the side t0 fell on, never for the deploy order.
+    function _rivalAt(uint160 spIfT0IsToken0, uint160 spOtherwise) internal returns (MockV3BookPool off) {
+        off = new MockV3BookPool(t0, t1, 500, TS);
+        off.setState(off.token0() == t0 ? spIfT0IsToken0 : spOtherwise, 1_000e18);
         MockERC20(t0).mint(address(off), 10e18);
         MockERC20(t1).mint(address(off), 10e18);
         hub.seedPool(address(off), BPC.KIND_V3, 500, address(0), t0, t1);
+    }
+
+    /// A held book beside a pool priced at a quarter of it, which the band leaves out from
+    /// below: the hop keeps one candidate, held at its cap (45e18 of 150e18), and the walk
+    /// settles it.
+    /// RED at e04f20a as first written ("precondition: one leg: 2 != 1", green at d68ab45): the
+    /// rival's price was written for token0 == t0, the fixture deploys t1 under t0, and the
+    /// rival stood at FOUR TIMES the held book. The upper edge dropped it until 057ae47; since
+    /// then the walk of its own book keeps it (`BlazePhoenixMath._walkedAbove`), which is the
+    /// row after this one. Measured, c28: that two-leg plan settles and pays more than this
+    /// one, so the precondition was stale, not the plan. The quarter is now the hop's.
+    function test_3073_OneHop_BandKeepsOneHeldBook_PromiseIsItsBook() public {
+        MockV3BookPool h = _book(t0, t1, FEE, 1_000_000e18, 150e18);
+        MockV3BookPool off = _rivalAt(uint160(1 << 95), uint160(1 << 97));
         uint256 amt = 120e18;
         uint256 hPays = BPC.v4WalkOut(address(h), bytes32(0), amt, 0, 0, h.token0() == t0);
+        uint256 offPays = BPC.v4WalkOut(address(off), bytes32(0), amt / 100, 0, 0, off.token0() == t0);
         RoutePlan memory plan = solver.findBestRoutePlan(t0, t1, amt);
         _log(plan);
         _i2(plan.best);
+        assertLt(offPays * 100 * 3, hPays, "precondition: the rival is priced under a third of the held book, in the hop's direction");
         assertEq(plan.best.hops[0].legs.length, 1, "precondition: one leg");
         assertEq(plan.best.hops[0].legs[0].pool, address(h), "precondition: the held book");
         assertGt(hPays, BPC.mulDiv(150e18, 3_000, BPC.BPS), "precondition: its book pays past the cap");
         assertEq(plan.best.totalOut, hPays, "the hop is promised what the held book pays");
         assertGe(_settles(amt, plan), _net(hPays), "and delivers it, net of the protocol fee");
+    }
+
+    /// THE SEAM BETWEEN THE GATE AND THE PROMISE (c28). The same rival at four times the held
+    /// book: its book (one range, L 1,000e18) says 386.9e18 for the order and the pool holds
+    /// 10e18. `_walkedAbove` reads the book, so the rival stays in the band on a figure the pool
+    /// cannot pay. What it is PROMISED is another quantity with another producer
+    /// (`BlazePhoenixSolver._capacity`, on the tokenOut balance the probe read): 30% of what it
+    /// holds, 3e18, for the input its book sells that for. For every walked rival i of the hop:
+    ///     promise_i <= MAX_CONC_DRAIN_BPS * held_i / BPS <= held_i,  whatever W_i(a) said
+    /// and the hop is promised more than the held book alone pays, and the door delivers it.
+    /// Measured at e04f20a with the rival holding 0, 1, 4, 1e12, 10e18 and 40e18: every plan
+    /// settles at or above its promise; under 1e12 the rival gets no leg.
+    function test_3073_OneHop_WalkedRivalPastItsHoldings_IsPromisedInsideThem() public {
+        MockV3BookPool h = _book(t0, t1, FEE, 1_000_000e18, 150e18);
+        MockV3BookPool off = _rivalAt(uint160(1 << 97), uint160(1 << 95));
+        uint256 amt = 120e18;
+        uint256 hPays = BPC.v4WalkOut(address(h), bytes32(0), amt, 0, 0, h.token0() == t0);
+        (uint256 w, uint256 left) = BPC.v3PaysOnBudget(address(off), amt, off.token0() == t0, type(uint256).max, BPC.V3_PAY_READS);
+        emit log_named_uint("the rival's book says", w);
+        RoutePlan memory plan = solver.findBestRoutePlan(t0, t1, amt);
+        _log(plan);
+        Leg[] memory legs = plan.best.hops[0].legs;
+        assertGt(left, 0, "precondition: the rival's walk ended");
+        assertGt(w, 30 * MockERC20(t1).balanceOf(address(off)), "precondition: its book says over thirty times what the pool holds");
+        assertEq(legs.length, 2, "precondition: the walk of its own book keeps the rival beside the held book");
+        _i2(plan.best);
+        uint256 rival = legs[0].pool == address(off) ? 0 : 1;
+        assertEq(legs[rival].pool, address(off), "precondition: one leg is the rival's");
+        assertLe(legs[rival].expectedOut, BPC.mulDiv(10e18, 3_000, BPC.BPS), "the rival is promised no more than its cap, 30% of what it holds");
+        assertGt(plan.best.totalOut, hPays, "the hop is promised more than the held book alone pays");
+        uint256 held = MockERC20(t1).balanceOf(address(off));
+        assertGe(_settles(amt, plan), _net(plan.best.totalOut), "and the door delivers the promise, net of the protocol fee");
+        assertGe(held - MockERC20(t1).balanceOf(address(off)), _net(legs[rival].expectedOut), "the rival pays its leg, net of the protocol fee");
     }
 
     /// The split weighs by holdings: three books holding 4,000e18 at a 1% fee take most of the

@@ -1,8 +1,8 @@
 {
-  "a_admitted_1hop_deep": "214175",
-  "b1_refused_1hop_honest": "190785",
-  "b2_refused_2hops_honest": "300554",
-  "c_refused_4topologies_burn": "3240449",
-  "n_refused_no_route": "59168",
-  "starve_solve_4topologies_burn": "3711547"
+  "a_admitted_1hop_deep": "218605",
+  "b1_refused_1hop_honest": "194570",
+  "b2_refused_2hops_honest": "308061",
+  "c_refused_4topologies_burn": "3265995",
+  "n_refused_no_route": "59339",
+  "starve_solve_4topologies_burn": "3737879"
 }
