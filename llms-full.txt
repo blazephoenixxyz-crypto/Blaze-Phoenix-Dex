@@ -1493,17 +1493,29 @@ before any public disclosure.
 
 ## Scope
 
-Six surfaces are in scope. The campaign page,
-[blazephoenix.xyz/bounty](https://blazephoenix.xyz/bounty), carries the same list
-and the reporting window.
+**The bug bounty programme closed on 12 December 2026, 23:59 UTC.** Reports
+submitted after the close are not eligible for an award. Reports submitted before
+it are assessed, and their awards paid, under the published terms and award table
+below: a report on the DEX, staking or website counts if it was submitted before
+1 December 2026, 00:00 UTC, the cutoff for that phase; a report on the public
+API, the MCP server and agent surfaces, the SDK or the Hermes plugin counts if it
+was submitted before the close. The campaign page,
+[blazephoenix.xyz/bounty](https://blazephoenix.xyz/bounty), carries the same
+dates.
 
-| Surface | What is covered | Hunt for | Source |
+A vulnerability found after the close is still welcome: report it privately as
+described above. It is handled as responsible disclosure, outside the award table.
+
+The surfaces the programme covered:
+
+| Surface | What is covered | Looked for | Source |
 |---|---|---|---|
 | DEX aggregator | Router, Solver, Hub, Quoter and Core: the deployed contracts and the release that launches after the campaign. `GET /api/deployments` is the authoritative list of what is deployed. | A quote diverging from execution; the Iron-Law floor bypassed; route weight sourced from self-reported pool state; a hostile hook reaching a user's swap. | [Blaze-Phoenix-Dex](https://github.com/blazephoenixxyz-crypto/Blaze-Phoenix-Dex) |
 | Staking engine | `BlazePhoenixStaking` and `BlazePhoenixMathLib`, published ahead of launch so they can be broken first. | Insolvency reachable, or value paid to the wrong party even while the conservation guard balances. | [Blaze-Phoenix-Staking](https://github.com/blazephoenixxyz-crypto/Blaze-Phoenix-Staking) |
 | Public API | `/api/quote`, `/api/verify`, `/api/stats`, `/api/tape`, `/api/openapi.json` and the rest of `blazephoenix.xyz/api`. | A response that makes a caller sign a worse trade than the chain would settle; cache poisoning; injection; authorisation bypass. | [Blaze-Phoenix-API](https://github.com/blazephoenixxyz-crypto/Blaze-Phoenix-API) |
 | MCP server and agent surfaces | `blazephoenix.xyz/mcp`, `/.well-known/mcp.json`, `/agents`, `llms.txt`, the machine-readable files, and the local server `@blazephoenix/mcp`. | A tool call or file that steers an AI agent into signing a harmful transaction, leaking data, or trusting forged content. | [blazephoenix-mcp](https://github.com/blazephoenixxyz-crypto/blazephoenix-mcp) |
 | SDK and calldata | `@blazephoenix/sdk`, and the route and calldata the API, MCP server and front end hand to integrators. | Calldata that encodes a different recipient, token, amount or minimum than the caller asked for. | [SDK](https://github.com/blazephoenixxyz-crypto/SDK) |
+| Hermes plugin | The `blazephoenix` plugin for Hermes Agent and its tools `blazephoenix_quote`, `blazephoenix_verify_calldata`, `blazephoenix_usd_value` and `blazephoenix_chains`. | A quote or calldata the plugin accepts although it differs from what your own node returned or from what the user asked for. | [blazephoenix-hermes-plugin](https://github.com/blazephoenixxyz-crypto/blazephoenix-hermes-plugin) |
 | Website | `blazephoenix.xyz`: the swap, staking and API tabs. | The interface showing one trade and asking the wallet to sign another; stored or reflected XSS with impact. | none published |
 
 ## Out of scope
@@ -1532,7 +1544,8 @@ documented, in [`docs/KNOWN_ISSUES.md`](docs/KNOWN_ISSUES.md). Read it before re
 - **API, MCP endpoint and website.** Test only against `blazephoenix.xyz`, or
   against your own local run of the published source. Do not test other hostnames,
   or the infrastructure and third-party services behind them.
-- **SDK and local MCP server.** They run entirely on your own RPC. Test them locally.
+- **SDK, local MCP server and Hermes plugin.** They run entirely on your own RPC.
+  Test them locally.
 - **No volumetric testing.** No denial-of-service, load testing, spam or
   rate-limit exhaustion of the public API.
 - **Stop at proof of concept.** Show the issue with the minimum needed; do not
@@ -1601,14 +1614,14 @@ proofs, Slither (fail on high), an EIP-170 size guard — also
 asserted inside the suite — and the offline gas ledger, which together with the
 suite are what branch protection on `main` requires; the Certora Prover (INV-20
 fail-closed), Solhint and the secret scan run alongside. Beyond the
-suite, a curated mutation guard of 625 named mutants, a shared-quantity
+suite, a curated mutation guard of named mutants (counted in the README), a shared-quantity
 register, a calldata-field matrix and twenty instruments over the compiled
 artefact are recomputed per commit. What each guarantees, and how to check it
 from a clean checkout: [`docs/AUDIT_METHOD.md`](./docs/AUDIT_METHOD.md).
 
-Track record, across this repo and the staking sibling: **62 researchers
-credited** in [`SECURITY_HALL_OF_FAME.md`](./SECURITY_HALL_OF_FAME.md) — a count
-you can check against that file rather than against this sentence — every
+Track record, across this repo and the staking sibling: the researchers
+credited in [`SECURITY_HALL_OF_FAME.md`](./SECURITY_HALL_OF_FAME.md) — counted
+from that file, at each commit, in the README's repository statistics — every
 confirmed finding fixed with a regression test that fails against the pre-fix
 code. One finding was rated Critical (conditional), in Router 1.0.0, and fixed;
 no loss of funds has occurred. Every report is reproduced red-first before a verdict
@@ -1631,9 +1644,8 @@ eyes rather than discover the terms after doing the work:
    granted is not something we can promise. What we can promise is the quantity
    and the schedule.
 2. **Payouts begin after the 15 January 2027 launch.** Reports are accepted, triaged and
-   acknowledged from now; settlement of awards starts after that date. If that
-   timing does not work for you, it is entirely reasonable to wait — the scope
-   is not going anywhere.
+   acknowledged for reports submitted before the close on 12 December 2026,
+   23:59 UTC (see Scope); settlement of awards starts after the launch.
 3. **Severity is our assessment, and we will show our reasoning.** Where we
    disagree with a reporter's rating we will say why in writing rather than
    silently downgrading.
@@ -1980,9 +1992,9 @@ Measured at commit `b9db56d` (2026-10-22), `FOUNDRY_PROFILE=release`: **338 `.t.
 308 local, 30 fork — holding **2,236 `test*` / `invariant*` / `check*` declarations** (lines
 matching `function (test|invariant|check)…(` under `test/`); **2,074 tests passed, 0 failed** in 380
 suites, 49 skipped (43 in the fork suites without an RPC, the five N-version checks and
-`PcTraceProbe`). The mutant register holds **625 curated mutants** (the length of `M` in
-`.github/scripts/mutants.py`, as `check_targets.py` reports it), each paired with the test that must
-kill it.
+`PcTraceProbe`). The mutant register holds the curated mutants (the length of `M` in
+`.github/scripts/mutants.py`, as `check_targets.py` reports it; the current count is in the README's
+repository statistics), each paired with the test that must kill it.
 
 Every skip names the lane that runs it. The fork suites need an RPC and run in CI's fork lane
 with one, where none is skipped; the five N-version checks run in their own lane, at other code

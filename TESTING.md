@@ -7,9 +7,9 @@ Measured at commit `b9db56d` (2026-10-22), `FOUNDRY_PROFILE=release`: **338 `.t.
 308 local, 30 fork — holding **2,236 `test*` / `invariant*` / `check*` declarations** (lines
 matching `function (test|invariant|check)…(` under `test/`); **2,074 tests passed, 0 failed** in 380
 suites, 49 skipped (43 in the fork suites without an RPC, the five N-version checks and
-`PcTraceProbe`). The mutant register holds **625 curated mutants** (the length of `M` in
-`.github/scripts/mutants.py`, as `check_targets.py` reports it), each paired with the test that must
-kill it.
+`PcTraceProbe`). The mutant register holds the curated mutants (the length of `M` in
+`.github/scripts/mutants.py`, as `check_targets.py` reports it; the current count is in the README's
+repository statistics), each paired with the test that must kill it.
 
 Every skip names the lane that runs it. The fork suites need an RPC and run in CI's fork lane
 with one, where none is skipped; the five N-version checks run in their own lane, at other code
