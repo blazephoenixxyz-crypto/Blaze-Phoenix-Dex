@@ -2322,6 +2322,8 @@ library BlazePhoenixCore {
     ///         twenty (test/tools/tickmath_certificate.py). Certified on every tick
     ///         (docs/assurance/tickmath-certificate.tsv): strictly increasing; ticks <= 0 are the true
     ///         value rounded up; within one Q96 unit through tick 132,821, below 2^-63 relative above.
+    /// @dev Third-party code: derived from Uniswap v4-core TickMath.getSqrtPriceAtTick (MIT). This
+    ///      function is available under the MIT License; see NOTICE. The rest of this file is BUSL-1.1.
     function sqrtPriceAtTick(int24 tick) internal pure returns (uint160 p) {
         // Unchecked by derivation, not by hope: r <= 2^128 before every product (each constant is
         // below 2^128, so r * c < 2^256 and (r * c) >> 128 < r); r >= 2^64 before the inversion (its

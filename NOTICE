@@ -29,3 +29,32 @@ public bug bounty (https://blazephoenix.xyz/bounty), or integrating with the
 deployed contracts through their public interfaces.
 
 Licensing enquiries: contact@blazephoenix.xyz
+
+--------------------------------------------------------------------------------
+
+THIRD-PARTY CODE
+
+The function sqrtPriceAtTick in src/BlazePhoenixCore.sol is derived from
+getSqrtPriceAtTick in the TickMath library of Uniswap v4-core, which its
+authors publish under the MIT License (SPDX-License-Identifier: MIT):
+
+  Source:  https://github.com/Uniswap/v4-core/blob/bea7f6d1c11cd5dc4f0d5151ffa37a1c239feee6/src/libraries/TickMath.sol
+  License: https://github.com/Uniswap/v4-core/blob/bea7f6d1c11cd5dc4f0d5151ffa37a1c239feee6/licenses/MIT_LICENSE
+  Commit:  bea7f6d1c11cd5dc4f0d5151ffa37a1c239feee6
+
+This portion is used and made available under the MIT License, whose full
+text, with its copyright notice, follows. The rest of this repository remains
+under the Business Source License 1.1 in LICENSE, and the reservation above
+continues to apply to it. That reservation does not restrict the rights the
+MIT License grants for this portion.
+
+---- MIT License (Uniswap v4-core, licenses/MIT_LICENSE) ----
+
+Copyright 2023 Universal Navigation Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the “Software”), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+---- end of MIT License ----
