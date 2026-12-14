@@ -13,7 +13,7 @@ faith what they found.
 
 > Private disclosure: **contact@blazephoenix.xyz** / blazephoenixxyz@proton.me.
 > Non-critical reports may be filed as a GitHub issue. Responsible disclosure is
-> credited here. Awards are floors, and payouts begin after the 15 December 2026
+> credited here. Awards are floors, and payouts begin after the 15 January 2027
 > launch, as set out in SECURITY.md.
 
 ---
