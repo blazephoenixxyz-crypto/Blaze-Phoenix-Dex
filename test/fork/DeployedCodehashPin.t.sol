@@ -29,6 +29,7 @@ pragma solidity 0.8.36;
 // =============================================================================
 
 import {Test, console2} from "forge-std/Test.sol";
+import {SettledFork} from "./SettledFork.sol";
 
 contract DeployedCodehashPinTest is Test {
     string constant TABLE = "test/fork/deployed-codehash.json";
@@ -36,7 +37,9 @@ contract DeployedCodehashPinTest is Test {
     function _chain(string memory json, string memory alias_) private returns (uint256 checked) {
         string memory root = string.concat(".", alias_);
         if (!vm.keyExistsJson(json, root)) return 0;
-        vm.createSelectFork(alias_);
+        // Base forks behind its head: see SettledFork for the -32001 it avoids.
+        if (keccak256(bytes(alias_)) == keccak256("base")) SettledFork.base();
+        else vm.createSelectFork(alias_);
         for (uint256 i; i < 16; ++i) {
             string memory p = string.concat(root, ".contracts[", vm.toString(i), "]");
             if (!vm.keyExistsJson(json, p)) break;

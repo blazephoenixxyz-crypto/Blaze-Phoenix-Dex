@@ -27,6 +27,7 @@ import {BlazePhoenixHub} from "../../src/BlazePhoenixHub.sol";
 import {BlazePhoenixSolver} from "../../src/BlazePhoenixSolver.sol";
 import {BlazePhoenixRouter} from "../../src/BlazePhoenixRouter.sol";
 import {BlazePhoenixQuoter} from "../../src/BlazePhoenixQuoter.sol";
+import {SettledFork} from "./SettledFork.sol";
 
 interface IERC20Probe {
     function balanceOf(address) external view returns (uint256);
@@ -474,7 +475,7 @@ contract BaseV4ProbeTest is ChainProbeBase {
         // a mascarar o resultado. O job `fork-tests` do CI tem o segredo e continua a corre-los
         // a serio, portanto a cobertura nao se perde; so deixa de haver vermelho falso.
         if (bytes(vm.envOr("DRPC_KEY", string(""))).length == 0) { vm.skip(true); return; }
-        vm.createSelectFork("base");
+        SettledFork.base();
     }
 
     function test_V4CanonicalPool_QuotesLive() public view {

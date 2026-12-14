@@ -30,6 +30,7 @@ import {BlazePhoenixHub} from "../../src/BlazePhoenixHub.sol";
 import {BlazePhoenixSolver} from "../../src/BlazePhoenixSolver.sol";
 import {BlazePhoenixRouter} from "../../src/BlazePhoenixRouter.sol";
 import {BlazePhoenixQuoter} from "../../src/BlazePhoenixQuoter.sol";
+import {SettledFork} from "./SettledFork.sol";
 
 interface IERC20Dyn {
     function balanceOf(address) external view returns (uint256);
@@ -56,7 +57,7 @@ contract V4DynamicDiscoveryTest is Test {
         // a mascarar o resultado. O job `fork-tests` do CI tem o segredo e continua a corre-los
         // a serio, portanto a cobertura nao se perde; so deixa de haver vermelho falso.
         if (bytes(vm.envOr("DRPC_KEY", string(""))).length == 0) { vm.skip(true); return; }
-        vm.createSelectFork("base");
+        SettledFork.base();
         (hub, solver, router, quoter) = BaseTestDeploy.deploy(address(this));
         hub.allowHook(HOOK, true);
         hub.addV4(AEON, BASE_WETH, DYN, TS, HOOK);
