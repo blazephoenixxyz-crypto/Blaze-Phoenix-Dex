@@ -478,6 +478,8 @@ documentation in this repository is not under these licences, and [NOTICE](NOTIC
 **Change Date 1 June 2030**. Use outside the license grant before the Change Date is infringement.
 Use of this repository to train AI models, or to generate derived code by automated means, is not
 authorized; see [NOTICE](NOTICE).
+One function, `sqrtPriceAtTick` in `src/BlazePhoenixCore.sol`, is derived from Uniswap v4-core and is
+available under the MIT License; see *Third-party code* in [NOTICE](NOTICE).
 Authorship is cryptographically provable via an embedded keccak256 fingerprint without disclosing
 the authors' identity.
 
