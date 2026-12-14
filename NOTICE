@@ -41,6 +41,7 @@ authors publish under the MIT License (SPDX-License-Identifier: MIT):
   Source:  https://github.com/Uniswap/v4-core/blob/bea7f6d1c11cd5dc4f0d5151ffa37a1c239feee6/src/libraries/TickMath.sol
   License: https://github.com/Uniswap/v4-core/blob/bea7f6d1c11cd5dc4f0d5151ffa37a1c239feee6/licenses/MIT_LICENSE
   Commit:  bea7f6d1c11cd5dc4f0d5151ffa37a1c239feee6
+  Copies:  test/ref/CoreRefCb1d7d9.sol and test/morf/CoreRefCb1d7d9.sol (test references)
 
 This portion is used and made available under the MIT License, whose full
 text, with its copyright notice, follows. The rest of this repository remains
