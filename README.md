@@ -90,7 +90,9 @@ A pool is weighed by what it pays for the next unit, never by what it says about
   [Blaze-Phoenix-Dex-v1](https://github.com/blazephoenixxyz-crypto/Blaze-Phoenix-Dex-v1), is the
   generation deployed on chain today. `test/fork/DeployedParity.t.sol` pins what is deployed on
   every network, so the two generations are never conflated.
-- **The BZPX token has not launched**, so on-chain volume reflects the calendar, not the code.
+- **BZPX launched on Base on 18 December 2026.** The only BZPX contract is
+  [`0x2a05f61d75b0ef417b25d321da86a420ae4a6222`](https://basescan.org/token/0x2a05f61d75b0ef417b25d321da86a420ae4a6222);
+  any other is fake. On-chain volume of the aggregator reflects the calendar, not the code.
 - **Everything the repository claims about itself is reproducible from a clean checkout;** see
   [Guarantees](#guarantees-and-how-to-check-each-one) and [Reproducing every gate](#reproducing-every-gate).
 
