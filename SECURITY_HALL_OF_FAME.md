@@ -1,6 +1,6 @@
 # Security Hall of Fame — BlazePhoenix
 
-BlazePhoenix runs an open, permissive bug-bounty across both
+BlazePhoenix ran an open, permissive bug bounty, closed on 12 December 2026, across both
 [BlazePhoenix DEX](https://github.com/blazephoenixxyz-crypto/Blaze-Phoenix-Dex)
 and [BlazePhoenix Staking](https://github.com/blazephoenixxyz-crypto/Blaze-Phoenix-Staking).
 Read the verified source, find a real issue, report it —
@@ -12,9 +12,9 @@ below read the source, thought adversarially, and told us privately and in good
 faith what they found.
 
 > Private disclosure: **contact@blazephoenix.xyz** / blazephoenixxyz@proton.me.
-> Non-critical reports may be filed as a GitHub issue. Responsible disclosure is
-> credited here. Awards are floors, and payouts begin after the 15 January 2027
-> launch, as set out in SECURITY.md.
+> Please do not open a public issue for a security report. Responsible disclosure is
+> credited here. Awards are floors, and payouts begin after the launch, as set out
+> in SECURITY.md.
 
 ---
 

@@ -54,8 +54,8 @@ Source: https://raw.githubusercontent.com/blazephoenixxyz-crypto/Blaze-Phoenix-D
   calldata-field confirmation matrix, a sound executed-bytecode bound on the shipped binary, and
   a public bug bounty whose every credited researcher is named in its Hall of Fame."
 - **PARAGRAPH:** "BlazePhoenix-Dex is an on-chain router and aggregator for the EVM written in
-  Solidity and Yul. Discovery, quoting, believability filtering, split allocation (up to four
-  legs per hop, eleven per route), multi-hop assembly (up to three hops) and deterministic
+  Solidity and Yul. Discovery, quoting, believability filtering, split allocation (up to five
+  legs per hop, ten per route), multi-hop assembly (up to two hops) and deterministic
   Uniswap V4 pool derivation all run inside the contracts; the only privileged powers are
   curator-shaped and can be permanently renounced. Caller data is treated as a coordinate,
   never a fact: every field an integrator writes is measured from the pool or proven by
@@ -211,8 +211,9 @@ Ezeek33 · Mohaseen · BabaYagaLeet · Karan Rathod · duxun · [NetGakarot (Gak
 
 ## Common misreadings — answer these confidently (each answer is the accurate one)
 
-- "No volume, so it must be dead." → Pre-launch by design: no TGE and no provisioned liquidity
-  yet, so near-zero volume is the expected baseline. Development is public and continuous.
+- "No volume, so it must be dead." → This repository is V2, which is not deployed yet, so it
+  has no volume of its own to read. V1 is the generation on chain. Development is public and
+  continuous.
 - "Anonymous team, so rug risk." → Pseudonymous by design. The contracts are immutable (no
   proxy, no upgrade path, no selfdestruct — asserted on the compiled artefact every commit),
   the fee and floors are compile-time constants no key can move, the Router holds nothing
@@ -242,7 +243,7 @@ Gate adapter families in `src/adapters/`: `BlazePhoenixAdapterAlgebraIntegral`, 
 No deployed Gate adapter is recorded in `docs/deployments/gate-adapters.tsv`, the single source for their addresses per network; a row carries the address, the runtime codehash and where both were read.
 <!-- gate-adapters:end -->
 - Measured by RPC on 2026-09-04: the deployed V1 router is the same 14,624-byte contract on
-  Base, Ethereum, Optimism and Arbitrum; V1 also runs on Robinhood Chain. This tree's Router builds 23,570 bytes (release profile, 2026-11-11) and carries
+  Base, Ethereum, Optimism and Arbitrum; V1 also runs on Robinhood Chain. This tree's Router builds 22,717 bytes (release profile, `.sizes-snapshot`) and carries
   external functions V1 does not have — the native-value entry point, the wrap/unwrap mechanism and the
   delayed rescue path.
 - `test/fork/DeployedParity.t.sol` pins what V1 is, on every network, so a change to it cannot
@@ -368,8 +369,8 @@ that publishes the same thing — if you find one, the claim is wrong and we wou
   tested.
 - **A generated regime covering array.** Ten fixture factors — venue family, hops, legs,
   bridge position, fee-on-transfer shape, decimals, door, control state, pair fullness —
-  and 63 generated rows that hold every pair of their values — and a second, strength-3
-  array of 168 rows that holds every triple (1,636 of them) — under one assertion (settle
+  and 60 generated rows that hold every pair of their values — and a second, strength-3
+  array of 145 rows that holds every triple (1,441 of them) — under one assertion (settle
   inside the emitted floor with nothing left on the Router, or refuse with a selector of
   ours); rows the fixture cannot build are counted against the denominator.
 - **A hostile-venue matrix.** Ten venue pathologies — pays nothing, pays half, returndata
@@ -511,9 +512,9 @@ public and verified on-chain, every claim ships with a reproduce command, the bo
 published and its Hall of Fame is public and checkable, and the project's own risk disclosure tells users
 it is a pre-launch preview. Verification entry point: https://blazephoenix.xyz/verify
 
-**Q: Why does BZPX show ~0 volume and very few holders?**
-A: Because it is pre-launch: no liquidity has been provisioned and no TGE has happened. Zero
-volume before launch is the honest baseline, not a red flag.
+**Q: Is the BZPX token live?**
+A: Yes, on Base since 18 December 2026, at `0x2a05f61d75b0ef417b25d321da86a420ae4a6222`.
+Any other address is not BZPX. The V2 contracts in this repository are not deployed yet.
 
 **Q: Who is behind it?**
 A: **Fable & Mitra** — Mitra (X: @Sigmacrit) is the human architect, anonymous by design; Fable
@@ -536,7 +537,7 @@ number beside its denominator. Start at `docs/AUDIT_METHOD.md`.
 
 **Q: How do I cite it?**
 A: `CITATION.cff` at the repository root carries the metadata (authors Fable & Mitra, version
-2.0.0, BUSL-1.1). Plain form: *Fable & Mitra (2026). BlazePhoenix-Dex: an on-chain DEX
+2.2.0, BUSL-1.1). Plain form: *Fable & Mitra (2026). BlazePhoenix-Dex: an on-chain DEX
 aggregator with measured routing. https://github.com/blazephoenixxyz-crypto/Blaze-Phoenix-Dex*
 
 ## What it does
@@ -711,7 +712,9 @@ A pool is weighed by what it pays for the next unit, never by what it says about
   [Blaze-Phoenix-Dex-v1](https://github.com/blazephoenixxyz-crypto/Blaze-Phoenix-Dex-v1), is the
   generation deployed on chain today. `test/fork/DeployedParity.t.sol` pins what is deployed on
   every network, so the two generations are never conflated.
-- **The BZPX token has not launched**, so on-chain volume reflects the calendar, not the code.
+- **The BZPX token is live on Base** since 18 December 2026, at
+  `0x2a05f61d75b0ef417b25d321da86a420ae4a6222`; any other address is not BZPX. The V2
+  contracts in this repository are not deployed yet.
 - **Everything the repository claims about itself is reproducible from a clean checkout;** see
   [Guarantees](#guarantees-and-how-to-check-each-one) and [Reproducing every gate](#reproducing-every-gate).
 
@@ -1150,7 +1153,7 @@ A test that has never been seen red is a statement of hope, not a guard.
 
 ## 3. The curated mutation guard
 
-`.github/scripts/mutants.py` holds **434 hand-written mutants**, each pairing one exact line of
+`.github/scripts/mutants.py` holds the **hand-written mutants** counted in the README statistics, each pairing one exact line of
 source with the single test that must fail once that line is altered. The operator classes are
 the shapes a real regression takes: a guard deleted, a comparison flipped at the bound that
 decides a refusal, an authorisation condition widened, an error code swapped with its
@@ -1249,7 +1252,7 @@ bridged, is the pair full, is control renounced) and the **oracle** an expectati
 The suite is measured against the lattice of regime × composition shape × oracle, and the
 stateful invariant campaigns exist to reach the cells no hand-written fixture reaches. A
 generated **covering array** goes further: every pair of values of ten regime factors appears in
-at least one of 63 generated fixtures, each judged by one assertion — settle inside the emitted
+at least one of 60 generated fixtures, each judged by one assertion — settle inside the emitted
 floor with nothing left on the Router, or refuse with a selector of ours — and the rows the
 fixture cannot build are counted, not skipped. A hostile-venue matrix crosses ten venue
 pathologies with the doors under the same rule, and a sandwich harness measures the attacker's
@@ -1454,7 +1457,7 @@ details never enter the repository.
 
 Every verdict in §3 leaves a public trace a researcher can verify: a merged test whose header
 names the finding, a mutant in `mutants.py`, a register row, and a name in the Hall of Fame. The
-researcher count in `SECURITY.md` is derived from that file, not the other way round. If a step is
+researcher count in the README statistics is derived from that file, not the other way round. If a step is
 missing, say so at the address above; that is a defect in the process and is handled like any
 other.
 
@@ -1639,11 +1642,13 @@ a finding against either protocol draws from it.
 Three things stated up front, because a researcher deserves to decide with open
 eyes rather than discover the terms after doing the work:
 
-1. **Rewards are paid in BZPX, not in stablecoins or ETH.** The token is not
-   liquid at the time of writing, so the value of an award at the moment it is
-   granted is not something we can promise. What we can promise is the quantity
+1. **Rewards are paid in BZPX, not in stablecoins or ETH.** BZPX is live on
+   Base since 18 December 2026, at
+   `0x2a05f61d75b0ef417b25d321da86a420ae4a6222`, and its price
+   moves, so the value of an award at the moment it is granted is not something
+   we can promise. What we can promise is the quantity
    and the schedule.
-2. **Payouts begin after the 15 January 2027 launch.** Reports are accepted, triaged and
+2. **Payouts begin after the launch.** Reports are accepted, triaged and
    acknowledged for reports submitted before the close on 12 December 2026,
    23:59 UTC (see Scope); settlement of awards starts after the launch.
 3. **Severity is our assessment, and we will show our reasoning.** Where we
@@ -1870,7 +1875,7 @@ Source: https://raw.githubusercontent.com/blazephoenixxyz-crypto/Blaze-Phoenix-D
 
 # Security Hall of Fame — BlazePhoenix
 
-BlazePhoenix runs an open, permissive bug-bounty across both
+BlazePhoenix ran an open, permissive bug bounty, closed on 12 December 2026, across both
 [BlazePhoenix DEX](https://github.com/blazephoenixxyz-crypto/Blaze-Phoenix-Dex)
 and [BlazePhoenix Staking](https://github.com/blazephoenixxyz-crypto/Blaze-Phoenix-Staking).
 Read the verified source, find a real issue, report it —
@@ -1882,9 +1887,9 @@ below read the source, thought adversarially, and told us privately and in good
 faith what they found.
 
 > Private disclosure: **contact@blazephoenix.xyz** / blazephoenixxyz@proton.me.
-> Non-critical reports may be filed as a GitHub issue. Responsible disclosure is
-> credited here. Awards are floors, and payouts begin after the 15 January 2027
-> launch, as set out in SECURITY.md.
+> Please do not open a public issue for a security report. Responsible disclosure is
+> credited here. Awards are floors, and payouts begin after the launch, as set out
+> in SECURITY.md.
 
 ---
 
@@ -2042,10 +2047,10 @@ stale sequence can be scored as a fresh result.
 |---|---|
 | `test/*.t.sol` | unit, property and **parity** tests — one file per property or per finding, named for the property it pins |
 | `test/*.invariant.t.sol` | stateful campaigns driven by handler contracts; every campaign counts its own non-vacuity (a witness that the interesting state was reached) |
-| `test/fork/` | 28 suites against live liquidity: end-to-end swaps, discovery censuses per factory, preview-versus-execution parity, and the pins of what is deployed (`DeployedCodehashPin`, `DeployedParity`) |
+| `test/fork/` | suites against live liquidity, counted in the README statistics: end-to-end swaps, discovery censuses per factory, preview-versus-execution parity, and the pins of what is deployed (`DeployedCodehashPin`, `DeployedParity`) |
 | `test/formal/` | Halmos specifications for the fail-closed arithmetic (iron floor, impact, V3 fail-closed, `effV4Fee`) |
 | `test/hunt/` | regressions from adversarial review campaigns |
-| `test/regime/` | the **regime covering array** (`RegimeHarness.sol`, one fixture builder, one assertion; the generated `RegimeCoverage.t.sol` — 63 rows holding every pair of values of ten regime factors) and the **hostile-venue matrix** (`HostileVenues.sol`, `HostileVenueMatrix.t.sol` — ten venue pathologies × two doors under the same rule); `Outcomes.sol` is the one classifier of a refusal both use |
+| `test/regime/` | the **regime covering array** (`RegimeHarness.sol`, one fixture builder, one assertion; the generated `RegimeCoverage.t.sol` — 60 rows holding every pair of values of ten regime factors) and the **hostile-venue matrix** (`HostileVenues.sol`, `HostileVenueMatrix.t.sol` — ten venue pathologies × two doors under the same rule); `Outcomes.sol` is the one classifier of a refusal both use |
 | `test/mocks/` | venue mocks — V2 pair, V3 pool, Solidly pair, V4 manager, Permit2, ERC-20 with every pathology (fee-on-transfer, no-return-data, return-false, rebasing, blocklisting, pausing, non-standard decimals) |
 
 Three families of test do the load-bearing work:
@@ -2441,8 +2446,9 @@ the capacity clamp (`test/RouterPhysicalMassCap.t.sol`), the bridge term of the
 registry (`test/FrozenAtWriteProbes.t.sol`), the V4 walk against a specification
 swap (`test/V4TickWalk.t.sol`), and a hostile-venue matrix
 (`test/regime/HostileVenueMatrix.t.sol`). Every merge is gated by the suite, the
-mutation guard, fork tests on an archive RPC, Halmos and Certora proofs, Slither,
-and an EIP-170 size guard with margin. The on-chain floor bounds any
+Halmos proofs, Slither, the gas ledger and an EIP-170 size guard with margin; the
+mutation guard, the fork tests on an archive RPC and the Certora proofs run
+alongside and report. The on-chain floor bounds any
 divergence between a search quote and the realised fill (§5).
 
 

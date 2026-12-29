@@ -167,11 +167,13 @@ a finding against either protocol draws from it.
 Three things stated up front, because a researcher deserves to decide with open
 eyes rather than discover the terms after doing the work:
 
-1. **Rewards are paid in BZPX, not in stablecoins or ETH.** The token is not
-   liquid at the time of writing, so the value of an award at the moment it is
-   granted is not something we can promise. What we can promise is the quantity
+1. **Rewards are paid in BZPX, not in stablecoins or ETH.** BZPX is live on
+   Base since 18 December 2026, at
+   `0x2a05f61d75b0ef417b25d321da86a420ae4a6222`, and its price
+   moves, so the value of an award at the moment it is granted is not something
+   we can promise. What we can promise is the quantity
    and the schedule.
-2. **Payouts begin after the 15 January 2027 launch.** Reports are accepted, triaged and
+2. **Payouts begin after the launch.** Reports are accepted, triaged and
    acknowledged for reports submitted before the close on 12 December 2026,
    23:59 UTC (see Scope); settlement of awards starts after the launch.
 3. **Severity is our assessment, and we will show our reasoning.** Where we

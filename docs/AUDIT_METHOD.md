@@ -33,7 +33,7 @@ A test that has never been seen red is a statement of hope, not a guard.
 
 ## 3. The curated mutation guard
 
-`.github/scripts/mutants.py` holds **434 hand-written mutants**, each pairing one exact line of
+`.github/scripts/mutants.py` holds the **hand-written mutants** counted in the README statistics, each pairing one exact line of
 source with the single test that must fail once that line is altered. The operator classes are
 the shapes a real regression takes: a guard deleted, a comparison flipped at the bound that
 decides a refusal, an authorisation condition widened, an error code swapped with its
@@ -132,7 +132,7 @@ bridged, is the pair full, is control renounced) and the **oracle** an expectati
 The suite is measured against the lattice of regime × composition shape × oracle, and the
 stateful invariant campaigns exist to reach the cells no hand-written fixture reaches. A
 generated **covering array** goes further: every pair of values of ten regime factors appears in
-at least one of 63 generated fixtures, each judged by one assertion — settle inside the emitted
+at least one of 60 generated fixtures, each judged by one assertion — settle inside the emitted
 floor with nothing left on the Router, or refuse with a selector of ours — and the rows the
 fixture cannot build are counted, not skipped. A hostile-venue matrix crosses ten venue
 pathologies with the doors under the same rule, and a sandwich harness measures the attacker's
