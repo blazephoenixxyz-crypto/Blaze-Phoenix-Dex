@@ -167,6 +167,7 @@ the capacity clamp (`test/RouterPhysicalMassCap.t.sol`), the bridge term of the
 registry (`test/FrozenAtWriteProbes.t.sol`), the V4 walk against a specification
 swap (`test/V4TickWalk.t.sol`), and a hostile-venue matrix
 (`test/regime/HostileVenueMatrix.t.sol`). Every merge is gated by the suite, the
-mutation guard, fork tests on an archive RPC, Halmos and Certora proofs, Slither,
-and an EIP-170 size guard with margin. The on-chain floor bounds any
+Halmos proofs, Slither, the gas ledger and an EIP-170 size guard with margin; the
+mutation guard, the fork tests on an archive RPC and the Certora proofs run
+alongside and report. The on-chain floor bounds any
 divergence between a search quote and the realised fill (§5).

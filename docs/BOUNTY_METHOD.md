@@ -116,7 +116,7 @@ details never enter the repository.
 
 Every verdict in §3 leaves a public trace a researcher can verify: a merged test whose header
 names the finding, a mutant in `mutants.py`, a register row, and a name in the Hall of Fame. The
-researcher count in `SECURITY.md` is derived from that file, not the other way round. If a step is
+researcher count in the README statistics is derived from that file, not the other way round. If a step is
 missing, say so at the address above; that is a defect in the process and is handled like any
 other.
 

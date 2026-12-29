@@ -7,9 +7,9 @@ Measured at commit `b9db56d` (2026-10-22), `FOUNDRY_PROFILE=release`: **338 `.t.
 308 local, 30 fork — holding **2,236 `test*` / `invariant*` / `check*` declarations** (lines
 matching `function (test|invariant|check)…(` under `test/`); **2,074 tests passed, 0 failed** in 380
 suites, 49 skipped (43 in the fork suites without an RPC, the five N-version checks and
-`PcTraceProbe`). The mutant register holds **625 curated mutants** (the length of `M` in
-`.github/scripts/mutants.py`, as `check_targets.py` reports it), each paired with the test that must
-kill it.
+`PcTraceProbe`). The mutant register holds the curated mutants (the length of `M` in
+`.github/scripts/mutants.py`, as `check_targets.py` reports it; the current count is in the README's
+repository statistics), each paired with the test that must kill it.
 
 Every skip names the lane that runs it. The fork suites need an RPC and run in CI's fork lane
 with one, where none is skipped; the five N-version checks run in their own lane, at other code
@@ -57,10 +57,10 @@ stale sequence can be scored as a fresh result.
 |---|---|
 | `test/*.t.sol` | unit, property and **parity** tests — one file per property or per finding, named for the property it pins |
 | `test/*.invariant.t.sol` | stateful campaigns driven by handler contracts; every campaign counts its own non-vacuity (a witness that the interesting state was reached) |
-| `test/fork/` | 28 suites against live liquidity: end-to-end swaps, discovery censuses per factory, preview-versus-execution parity, and the pins of what is deployed (`DeployedCodehashPin`, `DeployedParity`) |
+| `test/fork/` | suites against live liquidity, counted in the README statistics: end-to-end swaps, discovery censuses per factory, preview-versus-execution parity, and the pins of what is deployed (`DeployedCodehashPin`, `DeployedParity`) |
 | `test/formal/` | Halmos specifications for the fail-closed arithmetic (iron floor, impact, V3 fail-closed, `effV4Fee`) |
 | `test/hunt/` | regressions from adversarial review campaigns |
-| `test/regime/` | the **regime covering array** (`RegimeHarness.sol`, one fixture builder, one assertion; the generated `RegimeCoverage.t.sol` — 63 rows holding every pair of values of ten regime factors) and the **hostile-venue matrix** (`HostileVenues.sol`, `HostileVenueMatrix.t.sol` — ten venue pathologies × two doors under the same rule); `Outcomes.sol` is the one classifier of a refusal both use |
+| `test/regime/` | the **regime covering array** (`RegimeHarness.sol`, one fixture builder, one assertion; the generated `RegimeCoverage.t.sol` — 60 rows holding every pair of values of ten regime factors) and the **hostile-venue matrix** (`HostileVenues.sol`, `HostileVenueMatrix.t.sol` — ten venue pathologies × two doors under the same rule); `Outcomes.sol` is the one classifier of a refusal both use |
 | `test/mocks/` | venue mocks — V2 pair, V3 pool, Solidly pair, V4 manager, Permit2, ERC-20 with every pathology (fee-on-transfer, no-return-data, return-false, rebasing, blocklisting, pausing, non-standard decimals) |
 
 Three families of test do the load-bearing work:
